@@ -2998,6 +2998,7 @@ class DataFetcherManager:
                 "is_on_list": bool(payload.get("is_on_list", False)),
                 "recent_count": int(payload.get("recent_count", 0)),
                 "latest_date": payload.get("latest_date"),
+                "details": payload.get("details", []),
             },
             self._normalize_source_chain(
                 payload.get("source_chain", []),

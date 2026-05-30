@@ -2940,6 +2940,113 @@ class GeminiAnalyzer:
 > 两融数据作为辅助判断：融资余额持续增长说明杠杆资金看多；融券余额突增需警惕做空压力；融资融券净额变化可结合主力资金流向综合判断。
 """
 
+        # 添加龙虎榜数据（游资/机构动向）
+        dragon_tiger_block = (
+            fundamental_context.get("dragon_tiger", {})
+            if isinstance(fundamental_context, dict)
+            else {}
+        )
+        dragon_tiger_data = (
+            dragon_tiger_block.get("data", {})
+            if isinstance(dragon_tiger_block, dict)
+            else {}
+        )
+        is_on_list = dragon_tiger_data.get("is_on_list", False)
+        recent_count = dragon_tiger_data.get("recent_count", 0)
+        latest_date = dragon_tiger_data.get("latest_date")
+        details = dragon_tiger_data.get("details", [])
+        has_dragon_tiger = is_on_list or recent_count > 0 or bool(details)
+        if has_dragon_tiger:
+            details_text = ""
+            if details:
+                for d in details[:5]:
+                    seat = d.get("seat", "未知")
+                    buy = d.get("buy")
+                    sell = d.get("sell")
+                    reason = d.get("reason", "")
+                    date = d.get("date", "")
+                    amount_text = ""
+                    if buy is not None:
+                        amount_text += f"买入 {buy:.0f}万"
+                    if sell is not None:
+                        amount_text += f" 卖出 {sell:.0f}万"
+                    details_text += f"  - {date} {seat}: {amount_text.strip()}"
+                    if reason:
+                        details_text += f" ({reason})"
+                    details_text += "\n"
+            prompt += f"""
+### 龙虎榜数据（游资/机构动向）
+| 指标 | 数值 | 决策含义 |
+|------|------|----------|
+| 近期是否上榜 | {"是" if is_on_list else "否"} | 上榜表示有大资金关注 |
+| 上榜次数 | {recent_count} 次 | 频繁上榜需关注资金动向 |
+| 最新上榜日期 | {latest_date or "N/A"} | |
+
+席位详情（游资/机构买卖）：
+{details_text if details_text else "  无详细席位数据"}
+
+> 龙虎榜数据可辅助判断是否有知名游资或机构介入。频繁上榜且买入金额较大，说明有大资金关注；若卖出席位以机构为主，需警惕资金撤离。
+"""
+
+        # 添加十大股东变动
+        institution_block = (
+            fundamental_context.get("institution", {})
+            if isinstance(fundamental_context, dict)
+            else {}
+        )
+        institution_data = (
+            institution_block.get("data", {})
+            if isinstance(institution_block, dict)
+            else {}
+        )
+        inst_change = institution_data.get("institution_holding_change")
+        top10_change = institution_data.get("top10_holder_change")
+        top10_holders = institution_data.get("top10_holders", [])
+        has_shareholder = inst_change is not None or top10_change is not None or bool(top10_holders)
+        if has_shareholder:
+            holders_text = ""
+            if top10_holders:
+                for h in top10_holders[:10]:
+                    name = h.get("name", "未知")
+                    pct = h.get("holding_pct")
+                    change = h.get("change", "")
+                    pct_text = f"{pct:.2f}%" if pct is not None else "N/A"
+                    holders_text += f"  - {name}: 持股 {pct_text}"
+                    if change:
+                        holders_text += f", 变动 {change}"
+                    holders_text += "\n"
+            prompt += f"""
+### 十大股东变动（资金动向参考）
+| 指标 | 数值 | 决策含义 |
+|------|------|----------|
+| 机构持仓变化 | {inst_change if inst_change is not None else "N/A"} | 正值增仓，负值减仓 |
+| 十大股东持股变化 | {top10_change if top10_change is not None else "N/A"} | 整体增持偏正面 |
+
+主要股东名单及变动：
+{holders_text if holders_text else "  无详细股东数据"}
+
+> 十大股东变动可辅助判断是否有大资金流入或流出。机构增仓、股东增持通常偏正面；大股东减持、机构撤离需警惕。关注是否有知名牛散或机构新进。
+"""
+
+        # 添加波浪理论分析框架
+        prompt += """
+### 波浪理论分析（趋势结构参考）
+请根据近 120 日 K 线数据，运用艾略特波浪理论分析当前浪型：
+1. **识别当前浪型**：处于推动浪（1-3-5）还是调整浪（A-B-C）
+   - 第1浪：趋势反转第一波，量能温和
+   - 第3浪：最强推动浪，放大量，MACD强势
+   - 第5浪：量能弱于第3浪，可能顶背离
+   - A浪：第一次下跌，量大，多数人以为回调
+   - B浪：反弹弱于前期，量缩，陷阱风险高
+   - C浪：下跌力度超过A浪，完成调整
+2. **关键斐波那契位**：给出 0.382/0.618/1.618 支撑阻力位
+3. **买点判断**：第2浪回调企稳（黄金坑）> 第4浪回调企稳 > 第3浪初期突破
+4. **风险提示**：避免第5浪末端追高，B浪反弹不宜重仓
+5. **置信度**：标注波浪计数的置信度（高/中/低）
+
+> 波浪理论分析作为辅助参考，需结合其他技术指标验证。若波浪规则被违反（如第4浪侵入第1浪），需重新归数。
+"""
+
         # 添加筹码分布数据
         if 'chip' in context:
             chip = context['chip']

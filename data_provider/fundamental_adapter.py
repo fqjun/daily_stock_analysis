@@ -409,6 +409,23 @@ class AkshareFundamentalAdapter:
                 result["institution"]["top10_holder_change"] = holder_change
                 result["source_chain"].append(f"top10:{top10_source}")
 
+            # 提取十大股东详细信息
+            holders = []
+            name_col = next((c for c in top10_df.columns if any(k in str(c) for k in ("股东名称", "名称", "股东"))), None)
+            pct_col = next((c for c in top10_df.columns if any(k in str(c) for k in ("持股比例", "比例", "占比"))), None)
+            change_col = next((c for c in top10_df.columns if any(k in str(c) for k in ("增减", "变化", "变动"))), None)
+            if name_col:
+                for _, h_row in top10_df.head(10).iterrows():
+                    holder = {"name": _safe_str(h_row.get(name_col))}
+                    if pct_col:
+                        holder["holding_pct"] = _safe_float(h_row.get(pct_col))
+                    if change_col:
+                        holder["change"] = _safe_str(h_row.get(change_col))
+                    if holder.get("name"):
+                        holders.append(holder)
+            if holders:
+                result["institution"]["top10_holders"] = holders
+
         has_content = bool(result["growth"] or result["earnings"] or result["institution"])
         result["status"] = "partial" if has_content else "not_supported"
         return result
@@ -532,19 +549,22 @@ class AkshareFundamentalAdapter:
     def get_dragon_tiger_flag(self, stock_code: str, lookback_days: int = 20) -> Dict[str, Any]:
         """
         Return dragon-tiger signal in lookback window.
+        Enhanced: extract trading seat details (游资/机构), buy/sell amounts, and reasons.
         """
         result: Dict[str, Any] = {
             "status": "not_supported",
             "is_on_list": False,
             "recent_count": 0,
             "latest_date": None,
+            "details": [],  # 龙虎榜席位详情
             "source_chain": [],
             "errors": [],
         }
 
+        # 优先使用详情接口，可获取席位名称和买卖金额
         df, source, errors = self._call_df_candidates([
-            ("stock_lhb_stock_statistic_em", {}),
             ("stock_lhb_detail_em", {}),
+            ("stock_lhb_stock_statistic_em", {}),
             ("stock_lhb_jgmmtj_em", {}),
         ])
         result["errors"].extend(errors)
@@ -586,6 +606,36 @@ class AkshareFundamentalAdapter:
         result["latest_date"] = max(recent_dates).date().isoformat() if recent_dates else (
             max(parsed_dates).date().isoformat() if parsed_dates else None
         )
+
+        # 提取席位详情（取最近 5 条）
+        if not matched.empty:
+            recent_rows = matched.head(5)
+            for _, row in recent_rows.iterrows():
+                detail = {}
+                # 席位名称（游资/机构）
+                seat_name = _pick_by_keywords(row, ["营业部", "席位", "机构", "名称", "买方", "卖方"])
+                if seat_name:
+                    detail["seat"] = _safe_str(seat_name)
+                # 买入金额
+                buy_amount = _safe_float(_pick_by_keywords(row, ["买入", "买入额", "买入金额"]))
+                if buy_amount is not None:
+                    detail["buy"] = buy_amount
+                # 卖出金额
+                sell_amount = _safe_float(_pick_by_keywords(row, ["卖出", "卖出额", "卖出金额"]))
+                if sell_amount is not None:
+                    detail["sell"] = sell_amount
+                # 上榜原因
+                reason = _pick_by_keywords(row, ["原因", "解读", "上榜原因", "说明"])
+                if reason:
+                    detail["reason"] = _safe_str(reason)
+                # 日期
+                if date_col:
+                    date_val = _safe_str(row.get(date_col))
+                    if date_val:
+                        detail["date"] = date_val
+                if detail:
+                    result["details"].append(detail)
+
         result["status"] = "ok"
         result["source_chain"].append(f"dragon_tiger:{source}")
         return result
