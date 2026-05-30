@@ -2901,6 +2901,45 @@ class GeminiAnalyzer:
 > 资金流向只能作为价格位置的过滤器：接近压力且主力流出时不得追买；接近支撑且未放量跌破时，优先判断为持有观察、震荡或洗盘观察。
 """
 
+        # 添加两融数据
+        margin_block = (
+            fundamental_context.get("margin", {})
+            if isinstance(fundamental_context, dict)
+            else {}
+        )
+        margin_data = (
+            margin_block.get("data", {})
+            if isinstance(margin_block, dict)
+            else {}
+        )
+        margin_info = (
+            margin_data.get("margin", {})
+            if isinstance(margin_data, dict)
+            else {}
+        )
+        has_margin = (
+            isinstance(margin_info, dict)
+            and any(v is not None for v in margin_info.values())
+        )
+        if has_margin:
+            rzye = margin_info.get('rzye', 'N/A')
+            rqye = margin_info.get('rqye', 'N/A')
+            rzrqye = margin_info.get('rzrqye', 'N/A')
+            rzmre = margin_info.get('rzmre', 'N/A')
+            rqmcl = margin_info.get('rqmcl', 'N/A')
+            prompt += f"""
+### 融资融券数据（杠杆资金参考）
+| 指标 | 数值 | 决策含义 |
+|------|------|----------|
+| 融资余额 | {rzye} | 杠杆资金看多程度，余额增长表示杠杆资金看多 |
+| 融券余额 | {rqye} | 空头力量，余额增长表示做空力量增强 |
+| 融资融券余额 | {rzrqye} | 多空综合，净额为正偏多，为负偏空 |
+| 融资买入额 | {rzmre} | 当日杠杆买入力度 |
+| 融券卖出量 | {rqmcl} | 当日做空力度 |
+
+> 两融数据作为辅助判断：融资余额持续增长说明杠杆资金看多；融券余额突增需警惕做空压力；融资融券净额变化可结合主力资金流向综合判断。
+"""
+
         # 添加筹码分布数据
         if 'chip' in context:
             chip = context['chip']

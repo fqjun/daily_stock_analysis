@@ -470,6 +470,65 @@ class AkshareFundamentalAdapter:
         result["status"] = "partial" if has_content else "not_supported"
         return result
 
+    def get_margin_data(self, stock_code: str) -> Dict[str, Any]:
+        """
+        获取个股两融（融资融券）数据。
+
+        返回: 融资余额、融券余额、融资融券余额、融资买入额、融券卖出量
+        仅支持 A 股个股，ETF/港股/美股不支持。
+        """
+        result: Dict[str, Any] = {
+            "status": "not_supported",
+            "margin": {},
+            "source_chain": [],
+            "errors": [],
+        }
+
+        code = _normalize_code(stock_code)
+        # 6开头=沪市，0/3开头=深市
+        if code.startswith("6"):
+            candidates = [
+                ("stock_margin_detail_sse", {}),
+                ("stock_margin_detail_sse", {"date": ""}),
+            ]
+        else:
+            candidates = [
+                ("stock_margin_detail_szse", {}),
+                ("stock_margin_detail_szse", {"date": ""}),
+            ]
+
+        df, source, errors = self._call_df_candidates(candidates)
+        result["errors"].extend(errors)
+
+        if df is not None:
+            # 按股票代码筛选
+            code_cols = [c for c in df.columns if any(k in str(c) for k in ("证券代码", "股票代码", "代码"))]
+            matched = pd.DataFrame()
+            for col in code_cols:
+                try:
+                    series = df[col].astype(str).map(_normalize_code)
+                    cur = df[series == code]
+                    if not cur.empty:
+                        matched = cur
+                        break
+                except Exception:
+                    continue
+
+            if not matched.empty:
+                row = matched.iloc[0]
+                result["margin"] = {
+                    "rzye": _safe_float(_pick_by_keywords(row, ["融资余额"])),
+                    "rqye": _safe_float(_pick_by_keywords(row, ["融券余额"])),
+                    "rzrqye": _safe_float(_pick_by_keywords(row, ["融资融券余额"])),
+                    "rzmre": _safe_float(_pick_by_keywords(row, ["融资买入额"])),
+                    "rqmcl": _safe_float(_pick_by_keywords(row, ["融券卖出量", "融券余量"])),
+                }
+                result["source_chain"].append(f"margin:{source}")
+
+        has_content = bool(result["margin"])
+        result["status"] = "partial" if has_content else "not_supported"
+        return result
+
     def get_dragon_tiger_flag(self, stock_code: str, lookback_days: int = 20) -> Dict[str, Any]:
         """
         Return dragon-tiger signal in lookback window.

@@ -2742,6 +2742,12 @@ class DataFetcherManager:
                 [{"provider": "fundamental_pipeline", "result": "not_supported", "duration_ms": 0}],
                 ["etf not fully supported"],
             )
+            result_ctx["margin"] = self._build_fundamental_block(
+                "not_supported",
+                {},
+                [{"provider": "fundamental_pipeline", "result": "not_supported", "duration_ms": 0}],
+                ["etf not fully supported"],
+            )
             result_ctx["dragon_tiger"] = self._build_fundamental_block(
                 "not_supported",
                 {},
@@ -2764,6 +2770,14 @@ class DataFetcherManager:
             )
             _consume_budget(int((time.time() - capital_flow_start) * 1000))
 
+            margin_budget = min(fetch_timeout, remaining_seconds)
+            margin_start = time.time()
+            result_ctx["margin"] = self.get_margin_context(
+                stock_code,
+                budget_seconds=margin_budget,
+            )
+            _consume_budget(int((time.time() - margin_start) * 1000))
+
             dragon_tiger_budget = min(fetch_timeout, remaining_seconds)
             dragon_tiger_start = time.time()
             result_ctx["dragon_tiger"] = self.get_dragon_tiger_context(
@@ -2783,6 +2797,7 @@ class DataFetcherManager:
             "earnings": result_ctx["earnings"].get("status", "not_supported"),
             "institution": result_ctx["institution"].get("status", "not_supported"),
             "capital_flow": result_ctx["capital_flow"].get("status", "not_supported"),
+            "margin": result_ctx["margin"].get("status", "not_supported"),
             "dragon_tiger": result_ctx["dragon_tiger"].get("status", "not_supported"),
             "boards": result_ctx["boards"].get("status", "not_supported"),
         }
@@ -2793,6 +2808,7 @@ class DataFetcherManager:
             "earnings",
             "institution",
             "capital_flow",
+            "margin",
             "dragon_tiger",
             "boards",
         ):
@@ -2880,6 +2896,63 @@ class DataFetcherManager:
                 payload.get("source_chain", []),
                 "capital_flow",
                 capital_flow_status,
+                cost_ms,
+            ),
+            list(payload.get("errors", [])) + ([err] if err else []),
+        )
+
+    def get_margin_context(self, stock_code: str, budget_seconds: Optional[float] = None) -> Dict[str, Any]:
+        """两融数据块（fail-open）。"""
+        from src.config import get_config
+
+        config = get_config()
+        stock_code = normalize_stock_code(stock_code)
+        timeout = float(budget_seconds if budget_seconds is not None else config.fundamental_fetch_timeout_seconds)
+        if _market_tag(stock_code) != "cn" or _is_etf_code(stock_code):
+            return self._build_fundamental_block(
+                "not_supported",
+                {},
+                [{"provider": "fundamental_pipeline", "result": "not_supported", "duration_ms": 0}],
+                ["not supported"],
+            )
+
+        if timeout <= 0:
+            return self._build_fundamental_block(
+                "failed",
+                {},
+                [{"provider": "fundamental_pipeline", "result": "failed", "duration_ms": 0}],
+                ["fundamental stage timeout"],
+            )
+        payload, err, cost_ms = self._run_with_retry(
+            lambda: self._fundamental_adapter.get_margin_data(stock_code),
+            timeout,
+            "margin",
+        )
+        if not isinstance(payload, dict):
+            return self._build_fundamental_block(
+                "failed",
+                {},
+                [{"provider": "fundamental_pipeline", "result": "failed", "duration_ms": cost_ms}],
+                [err or "margin failed"],
+            )
+
+        margin_data = payload.get("margin") or {}
+        has_margin = any(v is not None for v in margin_data.values()) if isinstance(margin_data, dict) else False
+        adapter_status = str(payload.get("status", "not_supported"))
+        if has_margin:
+            margin_status = "ok"
+        elif adapter_status == "not_supported":
+            margin_status = "not_supported"
+        else:
+            margin_status = "partial"
+
+        return self._build_fundamental_block(
+            margin_status,
+            {"margin": payload.get("margin", {})},
+            self._normalize_source_chain(
+                payload.get("source_chain", []),
+                "margin",
+                margin_status,
                 cost_ms,
             ),
             list(payload.get("errors", [])) + ([err] if err else []),

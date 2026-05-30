@@ -29,6 +29,7 @@ class IntelAgent(BaseAgent):
         "search_comprehensive_intel",
         "get_stock_info",
         "get_capital_flow",
+        "get_margin_data",
     ]
 
     def system_prompt(self, ctx: AgentContext) -> str:
@@ -62,16 +63,24 @@ capital inflow/outflow data and include it in your analysis
 - main_net_inflow < 0: bearish signal (主力净流出)
 - inflow_5d / inflow_10d: medium-term accumulation or distribution trend
 
+## Margin Trading Interpretation (A-shares only)
+- rzye (融资余额): margin buying balance; rising = leveraged bulls increasing
+- rqye (融券余额): short selling balance; rising = bearish pressure increasing
+- rzrqye (融资融券余额): total margin balance; net positive = bullish, net negative = bearish
+- rzmre (融资买入额): today's margin buying amount; high = strong leveraged buying
+- rqmcl (融券卖出量): today's short selling volume; high = active shorting
+
 ## Output Format
 Return **only** a JSON object:
 {
   "signal": "strong_buy|buy|hold|sell|strong_sell",
   "confidence": 0.0-1.0,
-  "reasoning": "2-3 sentence summary of news/sentiment/capital-flow findings",
+  "reasoning": "2-3 sentence summary of news/sentiment/capital-flow/margin findings",
   "risk_alerts": ["list", "of", "detected", "risks"],
   "positive_catalysts": ["list", "of", "catalysts"],
   "sentiment_label": "very_positive|positive|neutral|negative|very_negative",
   "capital_flow_signal": "inflow|outflow|neutral|not_available",
+  "margin_signal": "bullish|bearish|neutral|not_available",
   "key_news": [
     {"title": "...", "impact": "positive|negative|neutral"}
   ]
@@ -88,7 +97,9 @@ Return **only** a JSON object:
             "(公司公告), risk events, and earnings outlook.\n"
             "2. Call get_capital_flow to obtain main-force (主力) capital flow data "
             "(A-share only; skip for HK/US).\n"
-            "3. Output the JSON opinion including capital_flow_signal."
+            "3. Call get_margin_data to obtain margin trading (融资融券) data "
+            "(A-share only; skip for HK/US).\n"
+            "4. Output the JSON opinion including capital_flow_signal."
         )
         return "\n".join(parts)
 

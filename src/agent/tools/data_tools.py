@@ -692,3 +692,68 @@ get_capital_flow_tool = ToolDefinition(
 
 
 ALL_DATA_TOOLS.append(get_capital_flow_tool)
+
+
+# ============================================================
+# get_margin_data
+# ============================================================
+
+def _handle_get_margin_data(stock_code: str) -> dict:
+    """Get margin trading (融资融券) data for a stock."""
+    manager = _get_fetcher_manager()
+    try:
+        ctx = manager.get_margin_context(stock_code)
+    except Exception as exc:
+        logger.warning("get_margin_data failed for %s: %s", stock_code, exc)
+        return {
+            "stock_code": stock_code,
+            "status": "error",
+            "error": f"margin data fetch failed: {exc}",
+        }
+
+    status = ctx.get("status", "not_supported")
+    if status == "not_supported":
+        return {
+            "stock_code": stock_code,
+            "status": "not_supported",
+            "note": "Margin trading data is only available for A-share stocks (not ETFs/indices).",
+        }
+
+    data = ctx.get("data", {})
+    margin = data.get("margin") or {}
+    errors = ctx.get("errors") or []
+
+    return {
+        "stock_code": stock_code,
+        "status": status,
+        "rzye": margin.get("rzye"),       # 融资余额
+        "rqye": margin.get("rqye"),       # 融券余额
+        "rzrqye": margin.get("rzrqye"),   # 融资融券余额
+        "rzmre": margin.get("rzmre"),     # 融资买入额
+        "rqmcl": margin.get("rqmcl"),     # 融券卖出量
+        "errors": errors,
+    }
+
+
+get_margin_data_tool = ToolDefinition(
+    name="get_margin_data",
+    description=(
+        "Get margin trading (融资融券) data for an A-share stock. "
+        "Returns margin buying balance (融资余额), short selling balance (融券余额), "
+        "total margin balance (融资融券余额), margin buying amount (融资买入额), "
+        "and short selling volume (融券卖出量). "
+        "Only supported for A-share individual stocks (not ETFs, indices, HK, or US stocks)."
+    ),
+    parameters=[
+        ToolParameter(
+            name="stock_code",
+            type="string",
+            description="A-share stock code, e.g., '600519'",
+        ),
+    ],
+    handler=_handle_get_margin_data,
+    category="data",
+)
+
+
+ALL_DATA_TOOLS.append(get_margin_data_tool)
