@@ -402,7 +402,13 @@ class AkshareFundamentalAdapter:
             ("stock_zh_a_gdhs_detail_em", {}),
         ])
         result["errors"].extend(top10_errors)
+
+        logger.info("[十大股东] 数据获取结果: source=%s, df_is_none=%s, errors=%s", top10_source, top10_df is None, top10_errors)
+
         if top10_df is not None:
+            logger.info("[十大股东] DataFrame 列名: %s", list(top10_df.columns))
+            logger.info("[十大股东] DataFrame 形状: %s", top10_df.shape)
+
             row = _extract_latest_row(top10_df, stock_code)
             if row is not None:
                 holder_change = _safe_float(_pick_by_keywords(row, ["增减", "变化", "持股变化", "变动"]))
@@ -414,6 +420,9 @@ class AkshareFundamentalAdapter:
             name_col = next((c for c in top10_df.columns if any(k in str(c) for k in ("股东名称", "名称", "股东"))), None)
             pct_col = next((c for c in top10_df.columns if any(k in str(c) for k in ("持股比例", "比例", "占比"))), None)
             change_col = next((c for c in top10_df.columns if any(k in str(c) for k in ("增减", "变化", "变动"))), None)
+
+            logger.info("[十大股东] 列名匹配: name_col=%s, pct_col=%s, change_col=%s", name_col, pct_col, change_col)
+
             if name_col:
                 for _, h_row in top10_df.head(10).iterrows():
                     holder = {"name": _safe_str(h_row.get(name_col))}
@@ -425,6 +434,9 @@ class AkshareFundamentalAdapter:
                         holders.append(holder)
             if holders:
                 result["institution"]["top10_holders"] = holders
+                logger.info("[十大股东] 提取的股东数据: %d 条", len(holders))
+            else:
+                logger.warning("[十大股东] 未提取到股东数据")
 
         has_content = bool(result["growth"] or result["earnings"] or result["institution"])
         result["status"] = "partial" if has_content else "not_supported"
@@ -494,6 +506,9 @@ class AkshareFundamentalAdapter:
         返回: 融资余额、融券余额、融资融券余额、融资买入额、融券卖出量
         仅支持 A 股个股，ETF/港股/美股不支持。
         """
+        import logging
+        logger = logging.getLogger(__name__)
+
         result: Dict[str, Any] = {
             "status": "not_supported",
             "margin": {},
@@ -502,24 +517,42 @@ class AkshareFundamentalAdapter:
         }
 
         code = _normalize_code(stock_code)
+        logger.info("[两融数据] 开始获取股票 %s 的两融数据, 归一化代码: %s", stock_code, code)
+
         # 6开头=沪市，0/3开头=深市
+        # akshare 的两融接口需要传入 date 参数，格式为 "YYYYMMDD"
+        from datetime import datetime, timedelta
+        today = datetime.now().strftime("%Y%m%d")
+        yesterday = (datetime.now() - timedelta(days=1)).strftime("%Y%m%d")
+
         if code.startswith("6"):
             candidates = [
+                ("stock_margin_detail_sse", {"date": today}),
+                ("stock_margin_detail_sse", {"date": yesterday}),
                 ("stock_margin_detail_sse", {}),
-                ("stock_margin_detail_sse", {"date": ""}),
             ]
         else:
             candidates = [
+                ("stock_margin_detail_szse", {"date": today}),
+                ("stock_margin_detail_szse", {"date": yesterday}),
                 ("stock_margin_detail_szse", {}),
-                ("stock_margin_detail_szse", {"date": ""}),
             ]
+
+        logger.info("[两融数据] 尝试的候选接口: %s", [(c[0], c[1]) for c in candidates])
 
         df, source, errors = self._call_df_candidates(candidates)
         result["errors"].extend(errors)
 
+        logger.info("[两融数据] 数据获取结果: source=%s, df_is_none=%s, errors=%s", source, df is None, errors)
+
         if df is not None:
+            logger.info("[两融数据] DataFrame 列名: %s", list(df.columns))
+            logger.info("[两融数据] DataFrame 形状: %s", df.shape)
+
             # 按股票代码筛选
             code_cols = [c for c in df.columns if any(k in str(c) for k in ("证券代码", "股票代码", "代码"))]
+            logger.info("[两融数据] 代码列: %s", code_cols)
+
             matched = pd.DataFrame()
             for col in code_cols:
                 try:
@@ -528,8 +561,11 @@ class AkshareFundamentalAdapter:
                     if not cur.empty:
                         matched = cur
                         break
-                except Exception:
+                except Exception as e:
+                    logger.warning("[两融数据] 按列 %s 筛选失败: %s", col, e)
                     continue
+
+            logger.info("[两融数据] 匹配结果: matched_is_empty=%s", matched.empty)
 
             if not matched.empty:
                 row = matched.iloc[0]
@@ -541,9 +577,13 @@ class AkshareFundamentalAdapter:
                     "rqmcl": _safe_float(_pick_by_keywords(row, ["融券卖出量", "融券余量"])),
                 }
                 result["source_chain"].append(f"margin:{source}")
+                logger.info("[两融数据] 提取的数据: %s", result["margin"])
+            else:
+                logger.warning("[两融数据] 未找到股票 %s 的匹配数据", stock_code)
 
         has_content = bool(result["margin"])
         result["status"] = "partial" if has_content else "not_supported"
+        logger.info("[两融数据] 最终状态: %s, has_content=%s", result["status"], has_content)
         return result
 
     def get_dragon_tiger_flag(self, stock_code: str, lookback_days: int = 20) -> Dict[str, Any]:
@@ -551,6 +591,9 @@ class AkshareFundamentalAdapter:
         Return dragon-tiger signal in lookback window.
         Enhanced: extract trading seat details (游资/机构), buy/sell amounts, and reasons.
         """
+        import logging
+        logger = logging.getLogger(__name__)
+
         result: Dict[str, Any] = {
             "status": "not_supported",
             "is_on_list": False,
@@ -561,6 +604,8 @@ class AkshareFundamentalAdapter:
             "errors": [],
         }
 
+        logger.info("[龙虎榜] 开始获取股票 %s 的龙虎榜数据", stock_code)
+
         # 优先使用详情接口，可获取席位名称和买卖金额
         df, source, errors = self._call_df_candidates([
             ("stock_lhb_detail_em", {}),
@@ -568,8 +613,15 @@ class AkshareFundamentalAdapter:
             ("stock_lhb_jgmmtj_em", {}),
         ])
         result["errors"].extend(errors)
+
+        logger.info("[龙虎榜] 数据获取结果: source=%s, df_is_none=%s, errors=%s", source, df is None, errors)
+
         if df is None:
+            logger.warning("[龙虎榜] 未获取到任何龙虎榜数据")
             return result
+
+        logger.info("[龙虎榜] DataFrame 列名: %s", list(df.columns))
+        logger.info("[龙虎榜] DataFrame 形状: %s", df.shape)
 
         # Try code filter
         code_cols = [c for c in df.columns if any(k in str(c) for k in ("代码", "股票代码", "证券代码"))]
