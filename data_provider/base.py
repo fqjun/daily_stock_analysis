@@ -27,7 +27,7 @@ import numpy as np
 from src.data.stock_index_loader import get_index_stock_name
 from src.data.stock_mapping import STOCK_NAME_MAP, is_meaningful_stock_name
 from src.services.run_diagnostics import record_provider_run
-from .fundamental_adapter import AkshareFundamentalAdapter
+from .fundamental_adapter import AkshareFundamentalAdapter, AStockDataFundamentalAdapter
 from .yfinance_fundamental_adapter import YfinanceFundamentalAdapter
 
 # 配置日志
@@ -597,7 +597,10 @@ class DataFetcherManager:
         else:
             # 默认数据源将在首次使用时延迟加载
             self._init_default_fetchers()
-        self._fundamental_adapter = AkshareFundamentalAdapter()
+        # 优先使用 a-stock-data 直连 HTTP API 适配器，提高稳定性
+        self._fundamental_adapter = AStockDataFundamentalAdapter()
+        # 保留 akshare 适配器作为备用（用于获取筹码分布等 a-stock-data 不支持的数据）
+        self._fundamental_adapter_akshare = AkshareFundamentalAdapter()
         self._yfinance_fundamental_adapter = YfinanceFundamentalAdapter()
         self._tickflow_fetcher = None
         self._tickflow_api_key: Optional[str] = None
@@ -2923,11 +2926,28 @@ class DataFetcherManager:
                 [{"provider": "fundamental_pipeline", "result": "failed", "duration_ms": 0}],
                 ["fundamental stage timeout"],
             )
+
+        # 优先使用 a-stock-data 适配器，失败时回退到 akshare 适配器
         payload, err, cost_ms = self._run_with_retry(
             lambda: self._fundamental_adapter.get_margin_data(stock_code),
             timeout,
             "margin",
         )
+
+        # 如果 a-stock-data 适配器失败，尝试 akshare 适配器
+        if not isinstance(payload, dict) or str(payload.get("status", "")) == "error":
+            logger.info("[两融数据] a-stock-data 适配器失败，尝试 akshare 备用方案")
+            remaining_timeout = max(0.1, timeout - cost_ms / 1000.0)
+            payload_akshare, err_akshare, cost_akshare = self._run_with_retry(
+                lambda: self._fundamental_adapter_akshare.get_margin_data(stock_code),
+                remaining_timeout,
+                "margin_akshare_fallback",
+            )
+            if isinstance(payload_akshare, dict) and str(payload_akshare.get("status", "")) != "error":
+                payload = payload_akshare
+                err = err_akshare
+                cost_ms += cost_akshare
+
         if not isinstance(payload, dict):
             return self._build_fundamental_block(
                 "failed",
@@ -2980,11 +3000,28 @@ class DataFetcherManager:
                 [{"provider": "fundamental_pipeline", "result": "failed", "duration_ms": 0}],
                 ["fundamental stage timeout"],
             )
+
+        # 优先使用 a-stock-data 适配器，失败时回退到 akshare 适配器
         payload, err, cost_ms = self._run_with_retry(
             lambda: self._fundamental_adapter.get_dragon_tiger_flag(stock_code),
             timeout,
             "dragon_tiger",
         )
+
+        # 如果 a-stock-data 适配器失败，尝试 akshare 适配器
+        if not isinstance(payload, dict) or str(payload.get("status", "")) == "error":
+            logger.info("[龙虎榜] a-stock-data 适配器失败，尝试 akshare 备用方案")
+            remaining_timeout = max(0.1, timeout - cost_ms / 1000.0)
+            payload_akshare, err_akshare, cost_akshare = self._run_with_retry(
+                lambda: self._fundamental_adapter_akshare.get_dragon_tiger_flag(stock_code),
+                remaining_timeout,
+                "dragon_tiger_akshare_fallback",
+            )
+            if isinstance(payload_akshare, dict) and str(payload_akshare.get("status", "")) != "error":
+                payload = payload_akshare
+                err = err_akshare
+                cost_ms += cost_akshare
+
         if not isinstance(payload, dict):
             return self._build_fundamental_block(
                 "failed",

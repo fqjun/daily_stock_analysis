@@ -691,3 +691,215 @@ class AkshareFundamentalAdapter:
         result["status"] = "ok"
         result["source_chain"].append(f"dragon_tiger:{source}")
         return result
+
+
+class AStockDataFundamentalAdapter:
+    """
+    基于 a-stock-data 直连 HTTP API 的基本面适配器。
+
+    优先使用腾讯/东财/新浪等直连接口，不依赖 akshare 库，
+    提高数据获取的稳定性。
+
+    用法：
+        adapter = AStockDataFundamentalAdapter()
+        margin_data = adapter.get_margin_data("600519")
+        dragon_tiger = adapter.get_dragon_tiger_flag("600519")
+    """
+
+    def __init__(self):
+        """延迟导入 a_stock_data_adapter，避免循环依赖。"""
+        self._adapter = None
+
+    def _get_adapter(self):
+        """懒加载 a_stock_data_adapter 模块。"""
+        if self._adapter is None:
+            from . import a_stock_data_adapter
+            self._adapter = a_stock_data_adapter
+        return self._adapter
+
+    def get_margin_data(self, stock_code: str) -> Dict[str, Any]:
+        """
+        获取融资融券数据，转换为 fundamental_adapter 标准格式。
+
+        参数:
+            stock_code: 股票代码，如 "600519"
+
+        返回:
+            {
+                "status": "ok" | "partial" | "not_supported" | "error",
+                "margin": {
+                    "rzye": 融资余额,
+                    "rqye": 融券余额,
+                    "rzrqye": 融资融券余额,
+                    "rzmre": 融资买入额,
+                    "rqmcl": 融券卖出量,
+                },
+                "source_chain": [...],
+                "errors": [...]
+            }
+        """
+        result: Dict[str, Any] = {
+            "status": "not_supported",
+            "margin": {},
+            "source_chain": [],
+            "errors": [],
+        }
+
+        try:
+            adapter = self._get_adapter()
+            code = _normalize_code(stock_code)
+            logger.info("[A股适配器] 获取两融数据: %s (归一化: %s)", stock_code, code)
+
+            # 调用 a_stock_data_adapter 的 margin_trading 函数
+            data = adapter.margin_trading(code, page_size=5)
+
+            if not data:
+                logger.warning("[A股适配器] 两融数据为空: %s", code)
+                result["status"] = "not_supported"
+                result["errors"].append("no_margin_data_available")
+                return result
+
+            # 取最新一条数据
+            latest = data[0]
+            result["margin"] = {
+                "rzye": latest.get("rzye"),
+                "rqye": latest.get("rqye"),
+                "rzrqye": latest.get("rzrqye"),
+                "rzmre": latest.get("rzmre"),
+                "rqmcl": latest.get("rqmcl"),
+            }
+            result["status"] = "ok"
+            result["source_chain"].append("a_stock_data:eastmoney_datacenter")
+            logger.info("[A股适配器] 两融数据获取成功: %s, 日期=%s", code, latest.get("date"))
+
+        except Exception as e:
+            logger.error("[A股适配器] 获取两融数据失败: %s, 错误: %s", stock_code, e)
+            result["status"] = "error"
+            result["errors"].append(str(e))
+
+        return result
+
+    def get_dragon_tiger_flag(self, stock_code: str, lookback_days: int = 20) -> Dict[str, Any]:
+        """
+        获取龙虎榜数据，转换为 fundamental_adapter 标准格式。
+
+        参数:
+            stock_code: 股票代码，如 "600519"
+            lookback_days: 回看天数，默认20天
+
+        返回:
+            {
+                "status": "ok" | "partial" | "not_supported" | "error",
+                "is_on_list": True/False,
+                "recent_count": 近期上榜次数,
+                "latest_date": "最新上榜日期",
+                "details": [
+                    {
+                        "seat": "席位名称",
+                        "buy": 买入金额(万),
+                        "sell": 卖出金额(万),
+                        "reason": "上榜原因",
+                        "date": "日期"
+                    },
+                    ...
+                ],
+                "source_chain": [...],
+                "errors": [...]
+            }
+        """
+        result: Dict[str, Any] = {
+            "status": "not_supported",
+            "is_on_list": False,
+            "recent_count": 0,
+            "latest_date": None,
+            "details": [],
+            "source_chain": [],
+            "errors": [],
+        }
+
+        try:
+            adapter = self._get_adapter()
+            code = _normalize_code(stock_code)
+            trade_date = datetime.now().strftime("%Y-%m-%d")
+
+            logger.info("[A股适配器] 获取龙虎榜数据: %s, 回看%d天", code, lookback_days)
+
+            # 调用 a_stock_data_adapter 的 dragon_tiger_board 函数
+            data = adapter.dragon_tiger_board(code, trade_date, look_back=lookback_days)
+
+            records = data.get("records", [])
+            seats = data.get("seats", {"buy": [], "sell": []})
+
+            if not records:
+                logger.info("[A股适配器] 龙虎榜无记录: %s", code)
+                result["status"] = "ok"
+                result["is_on_list"] = False
+                result["recent_count"] = 0
+                result["source_chain"].append("a_stock_data:eastmoney_datacenter")
+                return result
+
+            # 有上榜记录
+            result["is_on_list"] = True
+            result["recent_count"] = len(records)
+            result["latest_date"] = records[0].get("date")
+
+            # 构建席位详情（合并买入和卖出席位）
+            details = []
+            for seat in seats.get("buy", [])[:3]:
+                details.append({
+                    "seat": seat.get("name", ""),
+                    "buy": seat.get("buy_amt", 0),
+                    "sell": seat.get("sell_amt", 0),
+                    "reason": records[0].get("reason", "") if records else "",
+                    "date": records[0].get("date", "") if records else "",
+                })
+            for seat in seats.get("sell", [])[:2]:
+                details.append({
+                    "seat": seat.get("name", ""),
+                    "buy": seat.get("buy_amt", 0),
+                    "sell": seat.get("sell_amt", 0),
+                    "reason": records[0].get("reason", "") if records else "",
+                    "date": records[0].get("date", "") if records else "",
+                })
+
+            result["details"] = details
+            result["status"] = "ok"
+            result["source_chain"].append("a_stock_data:eastmoney_datacenter")
+            logger.info("[A股适配器] 龙虎榜数据获取成功: %s, 上榜%d次, 最新日期=%s",
+                       code, len(records), result["latest_date"])
+
+        except Exception as e:
+            logger.error("[A股适配器] 获取龙虎榜数据失败: %s, 错误: %s", stock_code, e)
+            result["status"] = "error"
+            result["errors"].append(str(e))
+
+        return result
+
+    def get_fundamental_bundle(self, stock_code: str) -> Dict[str, Any]:
+        """
+        获取基本面数据包（暂未实现，保留接口）。
+
+        这个方法可以后续扩展，用于获取财务指标、分红等数据。
+        """
+        return {
+            "status": "not_supported",
+            "growth": {},
+            "earnings": {},
+            "institution": {},
+            "source_chain": [],
+            "errors": ["not_implemented"],
+        }
+
+    def get_capital_flow(self, stock_code: str, top_n: int = 5) -> Dict[str, Any]:
+        """
+        获取资金流向数据（暂未实现，保留接口）。
+
+        这个方法可以后续扩展，用于获取个股和行业资金流向。
+        """
+        return {
+            "status": "not_supported",
+            "stock_flow": {},
+            "sector_rankings": {"top": [], "bottom": []},
+            "source_chain": [],
+            "errors": ["not_implemented"],
+        }
