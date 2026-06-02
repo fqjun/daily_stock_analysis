@@ -2921,6 +2921,13 @@ class GeminiAnalyzer:
             isinstance(margin_info, dict)
             and any(v is not None for v in margin_info.values())
         )
+
+        # [验证日志] 两融数据状态
+        logger.info("[新功能验证] 两融数据: margin_block_keys=%s, margin_info_keys=%s, has_margin=%s",
+                    list(margin_block.keys()) if isinstance(margin_block, dict) else "N/A",
+                    list(margin_info.keys()) if isinstance(margin_info, dict) else "N/A",
+                    has_margin)
+
         if has_margin:
             rzye = margin_info.get('rzye', 'N/A')
             rqye = margin_info.get('rqye', 'N/A')
@@ -2940,6 +2947,10 @@ class GeminiAnalyzer:
 > 两融数据作为辅助判断：融资余额持续增长说明杠杆资金看多；融券余额突增需警惕做空压力；融资融券净额变化可结合主力资金流向综合判断。
 """
 
+        # [验证日志] 确认新代码是否被执行
+        logger.info("[新功能验证] ========== 开始执行新增分析模块 ==========")
+        logger.info("[新功能验证] fundamental_context keys: %s", list(fundamental_context.keys()) if isinstance(fundamental_context, dict) else "Not a dict")
+
         # 添加龙虎榜数据（游资/机构动向）
         dragon_tiger_block = (
             fundamental_context.get("dragon_tiger", {})
@@ -2956,6 +2967,11 @@ class GeminiAnalyzer:
         latest_date = dragon_tiger_data.get("latest_date")
         details = dragon_tiger_data.get("details", [])
         has_dragon_tiger = is_on_list or recent_count > 0 or bool(details)
+
+        # [验证日志] 龙虎榜数据状态
+        logger.info("[新功能验证] 龙虎榜数据: is_on_list=%s, recent_count=%s, latest_date=%s, details_count=%d, has_dragon_tiger=%s",
+                    is_on_list, recent_count, latest_date, len(details), has_dragon_tiger)
+
         if has_dragon_tiger:
             details_text = ""
             if details:
@@ -3003,6 +3019,11 @@ class GeminiAnalyzer:
         top10_change = institution_data.get("top10_holder_change")
         top10_holders = institution_data.get("top10_holders", [])
         has_shareholder = inst_change is not None or top10_change is not None or bool(top10_holders)
+
+        # [验证日志] 股东数据状态
+        logger.info("[新功能验证] 十大股东数据: inst_change=%s, top10_change=%s, holders_count=%d, has_shareholder=%s",
+                    inst_change, top10_change, len(top10_holders), has_shareholder)
+
         if has_shareholder:
             holders_text = ""
             if top10_holders:
@@ -3027,6 +3048,9 @@ class GeminiAnalyzer:
 
 > 十大股东变动可辅助判断是否有大资金流入或流出。机构增仓、股东增持通常偏正面；大股东减持、机构撤离需警惕。关注是否有知名牛散或机构新进。
 """
+
+        # [验证日志] 波浪理论模块
+        logger.info("[新功能验证] 波浪理论分析模块: 已添加到 prompt")
 
         # 添加波浪理论分析框架
         prompt += """
