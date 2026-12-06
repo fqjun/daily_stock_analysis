@@ -16,6 +16,7 @@
 
 import logging
 import random
+import re
 import time
 from threading import BoundedSemaphore, RLock, Thread
 from abc import ABC, abstractmethod
@@ -28,14 +29,20 @@ from src.data.stock_index_loader import get_index_stock_name
 from src.data.stock_mapping import STOCK_NAME_MAP, is_meaningful_stock_name
 from src.services.run_diagnostics import record_provider_run
 from .fundamental_adapter import AkshareFundamentalAdapter, AStockDataFundamentalAdapter
+from .request_budget import RequestBudget, check_request_budget, http_restricted, request_budget_exhausted, request_timed_out
 from .yfinance_fundamental_adapter import YfinanceFundamentalAdapter
 
 # 配置日志
 logger = logging.getLogger(__name__)
 
 
+class _TerminalTaskError(str):
+    """A text error that should not start another worker for the same task."""
+
+
 # === 标准化列名定义 ===
 STANDARD_COLUMNS = ['date', 'open', 'high', 'low', 'close', 'volume', 'amount', 'pct_chg']
+_DAILY_REQUEST_BUDGET_SECONDS = 60
 
 
 def unwrap_exception(exc: Exception) -> Exception:
@@ -270,9 +277,45 @@ def canonical_stock_code(code: str) -> str:
     return (code or "").strip().upper()
 
 
+def _qualified_cn_code(stock_code: str) -> Optional[str]:
+    """Keep an explicitly selected Shanghai or Shenzhen market."""
+    match = re.fullmatch(
+        r"(?:(SH|SS|SZ)\.?([0-9]{6})|([0-9]{6})\.(SH|SS|SZ))",
+        canonical_stock_code(stock_code),
+    )
+    if match is None:
+        return None
+    market = match[1] or match[4]
+    code = match[2] or match[3]
+    return f"{code}.{'SH' if market == 'SS' else market}"
+
+
+def _explicit_cn_daily_index_code(stock_code: str) -> Optional[str]:
+    """Identify a qualified A-share index without reclassifying bare stock codes."""
+    qualified = _qualified_cn_code(stock_code)
+    if qualified is not None:
+        code, market = qualified.split(".", 1)
+        if (market == "SH" and code.startswith("000")) or (market == "SZ" and code.startswith("399")):
+            return qualified
+    return None
+
+
 class DataFetchError(Exception):
     """数据获取异常基类"""
-    pass
+
+
+def _check_daily_identity(data: pd.DataFrame, requested: str) -> None:
+    """Validate identity when the daily fetcher supplies its standard code column."""
+    if "code" not in data:
+        return
+    requested_index = _explicit_cn_daily_index_code(requested)
+    for value in data["code"].drop_duplicates():
+        if not isinstance(value, str):
+            raise DataFetchError(f"日线返回的证券身份无效，预期 {requested}")
+        returned_index = _explicit_cn_daily_index_code(value)
+        if (returned_index != requested_index
+                or normalize_stock_code(value) != normalize_stock_code(requested)):
+            raise DataFetchError(f"日线返回的证券身份不符，预期 {requested}")
 
 
 class RateLimitError(DataFetchError):
@@ -588,6 +631,7 @@ class DataFetcherManager:
         self._fetcher_call_locks: Dict[int, RLock] = {}
         self._fetcher_call_locks_lock = RLock()
         self._stock_name_cache: Dict[str, str] = {}
+        self._stock_name_ambiguities: set[str] = set()
         self._stock_name_cache_lock = RLock()
         
         if fetchers:
@@ -622,6 +666,8 @@ class DataFetcherManager:
             self._fetcher_call_locks_lock = RLock()
         if not hasattr(self, "_stock_name_cache") or self._stock_name_cache is None:
             self._stock_name_cache = {}
+        if not hasattr(self, "_stock_name_ambiguities") or self._stock_name_ambiguities is None:
+            self._stock_name_ambiguities = set()
         if not hasattr(self, "_stock_name_cache_lock") or self._stock_name_cache_lock is None:
             self._stock_name_cache_lock = RLock()
 
@@ -689,6 +735,7 @@ class DataFetcherManager:
         """Serialize shared fetcher state access through manager-owned per-instance locks."""
         method = getattr(fetcher, method_name)
         with self._get_fetcher_call_lock(fetcher):
+            check_request_budget()
             return method(*args, **kwargs)
 
     @classmethod
@@ -1122,6 +1169,27 @@ class DataFetcherManager:
             self._fetchers.append(fetcher)
             self._fetchers.sort(key=lambda f: f.priority)
             self._refresh_fetcher_indexes_locked()
+
+    @staticmethod
+    def get_bse_archive_daily_data(
+        stock_code: str, *, end_date: str, start_date: Optional[str] = None, count: Optional[int] = None
+    ) -> Tuple[pd.DataFrame, str]:
+        """Read explicit unadjusted BSE research history from the shared local archive."""
+        from .shared_workspace import workspace_module
+
+        archive = workspace_module("stock_data_shared.bse_daily")
+        try:
+            result = archive.bse_daily_history(archive.bse_symbol(stock_code), start=start_date, end=end_date, count=count)
+        except (ImportError, OSError, ValueError) as exc:
+            raise DataFetchError(f"北交所历史归档取数失败: {exc}") from exc
+        if not result["covers_end"]:
+            raise DataFetchError("北交所历史归档缺少窗口最后一个交易日的有效记录")
+        bars = result.pop("bars")
+        frame = pd.DataFrame.from_records(bars, columns=STANDARD_COLUMNS)
+        frame["date"] = pd.to_datetime(frame["date"])
+        frame["pct_chg"] = pd.to_numeric(frame["pct_chg"], errors="raise")
+        frame.attrs.update(result, stock_code=result["symbol"])
+        return frame, "TdxBseArchive"
     
     def get_daily_data(
         self, 
@@ -1135,7 +1203,7 @@ class DataFetcherManager:
         
         故障切换策略：
         1. 美股指数/美股股票直接路由到 YfinanceFetcher
-        2. 其他代码从最高优先级数据源开始尝试
+        2. 显式沪深指数交由 BaoStock 保留市场标识，其他代码从最高优先级数据源开始尝试
         3. 捕获异常后自动切换到下一个
         4. 记录每个数据源的失败原因
         5. 所有数据源失败后抛出详细异常
@@ -1154,10 +1222,15 @@ class DataFetcherManager:
         """
         from .us_index_mapping import is_us_index_code, is_us_stock_code
 
-        # Normalize code (strip SH/SZ prefix etc.)
-        stock_code = normalize_stock_code(stock_code)
+        # A qualified Shanghai index may share its digits with a Shenzhen stock.
+        explicit_index = _explicit_cn_daily_index_code(stock_code)
+        stock_code = explicit_index or normalize_stock_code(stock_code)
 
         fetchers = self._get_fetchers_snapshot()
+        if explicit_index:
+            # BaoStock's history query preserves the market. Other adapters
+            # use stock-specific endpoints or infer the market from the digits.
+            fetchers = [fetcher for fetcher in fetchers if fetcher.name == "BaostockFetcher"]
         errors = []
         request_start = time.time()
 
@@ -1174,6 +1247,8 @@ class DataFetcherManager:
         total_fetchers = len(fetchers)
 
         if total_fetchers == 0:
+            if explicit_index:
+                raise DataFetchError(f"A 股指数 {stock_code} 暂无可用的 BaoStock 日线数据源")
             market_label = "美股指数" if is_us_index else "美股" if is_us else "港股" if is_hk else "A股"
             error_summary = f"{market_label} {stock_code} 获取失败:\n暂无可用数据源"
             logger.error(f"[数据源终止] {stock_code} 获取失败: {error_summary}")
@@ -1271,12 +1346,23 @@ class DataFetcherManager:
             logger.error(f"[数据源终止] {stock_code} 获取失败: elapsed={elapsed:.2f}s\n{error_summary}")
             raise DataFetchError(error_summary)
 
+        eastmoney_restricted = False
+        daily_budget = RequestBudget(_DAILY_REQUEST_BUDGET_SECONDS)
+        eastmoney_fetchers = ("EfinanceFetcher", "AkshareFetcher")
         for attempt, fetcher in enumerate(fetchers, start=1):
+            if daily_budget.remaining() <= 0:
+                errors.append("日线请求总预算已用尽")
+                break
+            # Both built-in history adapters can hit Eastmoney as their first
+            # hop. Keep independent providers eligible after an explicit denial.
+            if eastmoney_restricted and fetcher.name in eastmoney_fetchers:
+                continue
             attempt_start = time.time()
             fallback_to = fetchers[attempt].name if attempt < total_fetchers else None
             try:
                 logger.info(f"[数据源尝试 {attempt}/{total_fetchers}] [{fetcher.name}] 获取 {stock_code}...")
-                df = self._call_fetcher_method(
+                df = daily_budget.run(
+                    self._call_fetcher_method,
                     fetcher,
                     "get_daily_data",
                     stock_code=stock_code,
@@ -1286,6 +1372,7 @@ class DataFetcherManager:
                 )
                 
                 if df is not None and not df.empty:
+                    _check_daily_identity(df, stock_code)
                     duration_ms = int((time.time() - attempt_start) * 1000)
                     record_provider_run(
                         data_type="daily_data",
@@ -1317,6 +1404,10 @@ class DataFetcherManager:
             except Exception as e:
                 error_type, error_reason = summarize_exception(e)
                 error_msg = f"[{fetcher.name}] ({error_type}) {error_reason}"
+                if fetcher.name in eastmoney_fetchers and http_restricted(e):
+                    eastmoney_restricted = True
+                    fallback_to = next((item.name for item in fetchers[attempt:]
+                                        if item.name not in eastmoney_fetchers), None)
                 duration_ms = int((time.time() - attempt_start) * 1000)
                 record_provider_run(
                     data_type="daily_data",
@@ -1333,9 +1424,8 @@ class DataFetcherManager:
                     f"error_type={error_type}, reason={error_reason}"
                 )
                 errors.append(error_msg)
-                if attempt < total_fetchers:
-                    next_fetcher = fetchers[attempt]
-                    logger.info(f"[数据源切换] {stock_code}: [{fetcher.name}] -> [{next_fetcher.name}]")
+                if fallback_to is not None:
+                    logger.info(f"[数据源切换] {stock_code}: [{fetcher.name}] -> [{fallback_to}]")
                 # 继续尝试下一个数据源
                 continue
         
@@ -1520,8 +1610,16 @@ class DataFetcherManager:
         # primary_quote holds the first successful result; we may supplement
         # missing fields (volume_ratio, turnover_rate, etc.) from later sources.
         primary_quote = None
+        eastmoney_restricted = False
+        tencent_attempted = False
         
         for source_index, source in enumerate(source_priority):
+            if eastmoney_restricted and source in ("efinance", "akshare_em"):
+                continue
+            if source in ("tencent", "akshare_qq"):
+                if tencent_attempted:
+                    continue
+                tencent_attempted = True
             attempt_start = time.time()
             fallback_to = source_priority[source_index + 1] if source_index + 1 < len(source_priority) else None
             fetcher = None
@@ -1603,6 +1701,8 @@ class DataFetcherManager:
             except Exception as e:
                 error_msg = f"[{source}] 失败: {str(e)}"
                 error_type, error_reason = summarize_exception(e)
+                if source in ("efinance", "akshare_em") and http_restricted(e):
+                    eastmoney_restricted = True
                 record_provider_run(
                     data_type="realtime_quote",
                     provider=getattr(fetcher, "name", source),
@@ -1652,6 +1752,15 @@ class DataFetcherManager:
         Copy non-None fields from *secondary* into *primary* where
         *primary* has None. Returns list of field names that were filled.
         """
+        for quote in (primary, secondary):
+            info = getattr(quote, "provenance", None) or {}
+            if info.get("upstream") == "qt.gtimg.cn":
+                other = secondary if quote is primary else primary
+                if (info.get("snapshot_date_status") != "current_date" or
+                        getattr(other, "trade_date", None) != quote.trade_date or
+                        getattr(other, "market", None) != quote.market or
+                        getattr(other, "as_of", None) != quote.as_of):
+                    return []
         filled = []
         for f in cls._SUPPLEMENT_FIELDS:
             if getattr(primary, f, None) is None:
@@ -1838,28 +1947,33 @@ class DataFetcherManager:
             股票中文名称，所有数据源都失败则返回 None
         """
         raw_stock_code = (stock_code or "").strip()
-        # Normalize code (strip SH/SZ prefix etc.)
-        stock_code = normalize_stock_code(stock_code)
-        static_name = STOCK_NAME_MAP.get(stock_code)
+        stock_code = normalize_stock_code(raw_stock_code)
+        qualified = _qualified_cn_code(raw_stock_code)
+        identity = qualified or stock_code
+        static_name = STOCK_NAME_MAP.get(stock_code) if not qualified else None
 
         # 1. 先检查缓存
-        cached_name = self._get_cached_stock_name(stock_code)
+        self._ensure_concurrency_guards()
+        with self._stock_name_cache_lock:
+            if identity in self._stock_name_ambiguities:
+                return ""
+        cached_name = self._get_cached_stock_name(identity)
         if cached_name is not None:
             return cached_name
         
         if is_meaningful_stock_name(static_name, stock_code):
-            return self._cache_stock_name(stock_code, static_name) or static_name
+            return self._cache_stock_name(identity, static_name) or static_name
 
-        index_name = get_index_stock_name(stock_code)
+        index_name = get_index_stock_name(stock_code) if not qualified else None
         if is_meaningful_stock_name(index_name, stock_code):
-            return self._cache_stock_name(stock_code, index_name) or index_name
+            return self._cache_stock_name(identity, index_name) or index_name
 
         # 2. 尝试从实时行情中获取（最快，可按需禁用）
-        if allow_realtime:
+        if allow_realtime and not qualified:
             quote = self.get_realtime_quote(raw_stock_code or stock_code, log_final_failure=False)
             if quote and hasattr(quote, 'name') and is_meaningful_stock_name(getattr(quote, 'name', ''), stock_code):
                 name = quote.name
-                self._cache_stock_name(stock_code, name)
+                self._cache_stock_name(identity, name)
                 logger.info(f"[股票名称] 从实时行情获取: {stock_code} -> {name}")
                 return name
 
@@ -1870,14 +1984,16 @@ class DataFetcherManager:
         for fetcher in self._get_fetchers_snapshot():
             if not hasattr(fetcher, 'get_stock_name'):
                 continue
+            if qualified and getattr(fetcher, "supports_qualified_security_name", False) is not True:
+                continue
             if is_us and fetcher.name not in _US_CAPABLE_FETCHERS:
                 continue
             if not self._is_fetcher_available(fetcher, capability="stock_name"):
                 continue
             try:
-                name = self._call_fetcher_method(fetcher, 'get_stock_name', stock_code)
+                name = self._call_fetcher_method(fetcher, 'get_stock_name', identity)
                 if is_meaningful_stock_name(name, stock_code):
-                    self._cache_stock_name(stock_code, name)
+                    self._cache_stock_name(identity, name)
                     logger.info(f"[股票名称] 从 {fetcher.name} 获取: {stock_code} -> {name}")
                     return name
             except Exception as e:
@@ -1907,9 +2023,24 @@ class DataFetcherManager:
                     logger.info(f"[{fetcher.name}] 获取所属板块成功: {stock_code}, count={len(boards)}")
                     return boards
             except Exception as e:
+                if http_restricted(e):
+                    logger.warning(f"[{fetcher.name}] 所属板块请求被拒绝: {e}")
+                    return []
                 logger.debug(f"[{fetcher.name}] 获取所属板块失败: {e}")
                 continue
-        return []
+
+        from .a_stock_data_adapter import get_concept_blocks
+
+        membership = get_concept_blocks(stock_code)
+        if membership["status"] != "ok":
+            return []
+        data = membership["data"]
+        types = {board["code"]: label for field, label in
+                 (("industry", "行业"), ("concept", "概念"), ("region", "地域"))
+                 for board in data[field]}
+        return self._normalize_belong_boards([
+            {**board, "type": types.get(board["code"])} for board in data["boards"]
+        ])
 
     def prefetch_stock_names(self, stock_codes: List[str], use_bulk: bool = False) -> None:
         """
@@ -1924,7 +2055,7 @@ class DataFetcherManager:
         """
         if not stock_codes:
             return
-        stock_codes = [normalize_stock_code(c) for c in stock_codes]
+        stock_codes = [_qualified_cn_code(code) or normalize_stock_code(code) for code in stock_codes]
         if use_bulk:
             self.batch_get_stock_names(stock_codes)
             return
@@ -1952,7 +2083,11 @@ class DataFetcherManager:
         # 1. 先检查缓存
         self._ensure_concurrency_guards()
         with self._stock_name_cache_lock:
+            ambiguous_codes = set(self._stock_name_ambiguities)
+            missing_codes.difference_update(ambiguous_codes)
             for code in stock_codes:
+                if code in ambiguous_codes:
+                    continue
                 cached_name = self._stock_name_cache.get(code)
                 if cached_name is not None:
                     result[code] = cached_name
@@ -1968,20 +2103,36 @@ class DataFetcherManager:
             if not self._is_fetcher_available(fetcher, capability="stock_list"):
                 continue
             try:
-                stock_list = self._call_fetcher_method(fetcher, 'get_stock_list')
+                scoped = getattr(fetcher, "supports_qualified_stock_list", False) is True
+                stock_list = self._call_fetcher_method(fetcher, 'get_stock_list', **({"include_market": True} if scoped else {}))
                 if stock_list is not None and not stock_list.empty:
-                    cache_updates: Dict[str, str] = {}
+                    name_groups: Dict[str, set] = {}
                     for _, row in stock_list.iterrows():
                         code = row.get('code')
                         name = row.get('name')
                         if code and name:
-                            cache_updates[code] = name
-                            if code in missing_codes:
-                                result[code] = name
-                                missing_codes.discard(code)
+                            qualified = _qualified_cn_code(row.get("qualified_code", "")) if scoped else None
+                            if qualified:
+                                name_groups.setdefault(qualified, set()).add(name)
+                            if not qualified or not _explicit_cn_daily_index_code(qualified):
+                                name_groups.setdefault(code, set()).add(name)
+                    conflicts = {key for key, names in name_groups.items() if len(names) > 1}
+                    ambiguous_codes.update(conflicts)
+                    if scoped:
+                        missing_codes.difference_update(conflicts)
+                    cache_updates = {key: next(iter(names)) for key, names in name_groups.items()
+                                     if len(names) == 1 and key not in ambiguous_codes}
+                    for code in missing_codes & cache_updates.keys():
+                        result[code] = cache_updates[code]
+                    missing_codes.difference_update(cache_updates)
 
-                    if cache_updates:
+                    if cache_updates or (scoped and conflicts):
                         with self._stock_name_cache_lock:
+                            if scoped:
+                                self._stock_name_ambiguities.update(conflicts)
+                                for key in conflicts:
+                                    self._stock_name_cache.pop(key, None)
+                                    result.pop(key, None)
                             self._stock_name_cache.update(cache_updates)
                     
                     if not missing_codes:
@@ -1993,7 +2144,7 @@ class DataFetcherManager:
                 continue
         
         # 3. 逐个获取剩余的
-        for code in list(missing_codes):
+        for code in missing_codes - ambiguous_codes:
             name = self.get_stock_name(code)
             if name:
                 result[code] = name
@@ -2046,6 +2197,8 @@ class DataFetcherManager:
                     return data
             except Exception as e:
                 logger.warning(f"[{fetcher.name}] 获取市场统计失败: {e}")
+                if http_restricted(e):
+                    break
                 continue
         return {}
 
@@ -2061,19 +2214,20 @@ class DataFetcherManager:
         Returns:
             (result, error, duration_ms)
         """
-        start = time.time()
+        start = time.monotonic()
         timeout_value = max(0.0, timeout_seconds)
         if timeout_value <= 0:
-            return None, f"{task_name} timeout", 0
+            return None, _TerminalTaskError(f"{task_name} timeout"), 0
+        budget = RequestBudget(timeout_value)
         result_holder: Dict[str, Any] = {}
         error_holder: Dict[str, Exception] = {}
 
         if not self._fundamental_timeout_slots.acquire(blocking=False):
-            return None, f"{task_name} timeout worker pool exhausted", int(timeout_value * 1000)
+            return None, _TerminalTaskError(f"{task_name} timeout worker pool exhausted"), int(timeout_value * 1000)
 
         def runner() -> None:
             try:
-                result_holder["value"] = task()
+                result_holder["value"] = budget.run(task)
             except Exception as exc:
                 error_holder["value"] = exc
             finally:
@@ -2090,13 +2244,20 @@ class DataFetcherManager:
                 self._fundamental_timeout_slots.release()
             except ValueError:
                 pass
-            return None, str(exc), int((time.time() - start) * 1000)
-        worker.join(timeout=timeout_value)
+            return None, str(exc), int((time.monotonic() - start) * 1000)
+        worker.join(timeout=budget.remaining())
         if worker.is_alive():
-            return None, f"{task_name} timeout", int(timeout_value * 1000)
+            budget.cancelled.set()
+            return None, _TerminalTaskError(f"{task_name} timeout"), int((time.monotonic() - start) * 1000)
         if "value" in error_holder:
-            return None, str(error_holder["value"]), int((time.time() - start) * 1000)
-        return result_holder.get("value"), None, int((time.time() - start) * 1000)
+            exc = error_holder["value"]
+            err = str(exc)
+            if request_timed_out(exc):
+                err = _TerminalTaskError(err or f"{task_name} timeout")
+            elif isinstance(exc, RateLimitError) or http_restricted(exc) or request_budget_exhausted(exc):
+                err = _TerminalTaskError(err)
+            return None, err, int((time.monotonic() - start) * 1000)
+        return result_holder.get("value"), None, int((time.monotonic() - start) * 1000)
 
     def _run_with_retry(
         self,
@@ -2112,20 +2273,20 @@ class DataFetcherManager:
         """
         config = self._get_fundamental_config()
         attempts = max(1, int(config.fundamental_retry_max))
-        remaining_seconds = max(0.0, float(timeout_seconds))
+        deadline = time.monotonic() + max(0.0, float(timeout_seconds))
         total_cost_ms = 0
         last_error: Optional[str] = None
 
         for _ in range(attempts):
+            remaining_seconds = deadline - time.monotonic()
             if remaining_seconds <= 0:
                 break
             result, err, cost_ms = self._run_with_timeout(task, remaining_seconds, task_name)
             total_cost_ms += cost_ms
-            remaining_seconds = max(0.0, remaining_seconds - cost_ms / 1000)
             if err is None:
                 return result, None, total_cost_ms
             last_error = err
-            if remaining_seconds <= 0:
+            if isinstance(err, _TerminalTaskError):
                 break
 
         return None, last_error, total_cost_ms
@@ -2520,6 +2681,41 @@ class DataFetcherManager:
             **blocks,
         }
 
+    def get_quarterly_financial_indicators(self, stock_code: str, year: int, quarter: int) -> Dict[str, Any]:
+        """Return explicit-period BaoStock indicators without invoking the complete fundamentals pipeline."""
+        from .shared_workspace import shared_enabled
+
+        if not shared_enabled("baostock_quarterly"):
+            return {"status": "not_enabled", "reason": "baostock_quarterly_disabled"}
+        fetcher = self._get_fetcher_by_name("BaostockFetcher", capability="quarterly_financial_indicators")
+        reader = getattr(fetcher, "get_quarterly_financial_indicators", None)
+        if reader is None:
+            return {"status": "not_enabled", "reason": "baostock_fetcher_unavailable"}
+        return reader(stock_code, year, quarter)
+
+    def get_valuation_history(self, stock_code: str, start_date: str, end_date: str) -> Dict[str, Any]:
+        """Read a dated valuation series without requesting a current quote."""
+        from .shared_workspace import shared_enabled
+
+        if not shared_enabled("baostock_valuation_history"):
+            return {"status": "not_enabled", "reason": "baostock_valuation_history_disabled"}
+        fetcher = self._get_fetcher_by_name("BaostockFetcher", capability="valuation_history")
+        if not callable(getattr(fetcher, "get_valuation_history", None)):
+            return {"status": "not_enabled", "reason": "baostock_fetcher_unavailable"}
+        return self._call_fetcher_method(fetcher, "get_valuation_history", stock_code, start_date, end_date)
+
+    def get_historical_minute_bars(self, stock_code: str, start_date: Optional[str], end_date: str, period: int,
+                                   count: int) -> Dict[str, Any]:
+        """Read only completed BaoStock sessions through the worktree capability."""
+        from .shared_workspace import shared_enabled, workspace_module
+
+        if not shared_enabled("baostock_history_minute"):
+            return {"status": "not_enabled", "reason": "baostock_history_minute_disabled"}
+        reader = workspace_module("stock_data_shared.minutes")
+        result = reader.historical_minutes(stock_code, start_date, end_date, period=period, count=count)
+        complete = result["quality"]["complete_sessions"] and len(result["rows"]) == count
+        return {**result, "status": "ok" if complete else "partial"}
+
     def get_fundamental_context(
         self,
         stock_code: str,
@@ -2845,12 +3041,17 @@ class DataFetcherManager:
         from src.config import get_config
 
         config = get_config()
+        source_stock_code = stock_code
+        explicit_index = _explicit_cn_daily_index_code(stock_code)
         stock_code = normalize_stock_code(stock_code)
         timeout = float(budget_seconds if budget_seconds is not None else config.fundamental_fetch_timeout_seconds)
-        if _market_tag(stock_code) != "cn" or _is_etf_code(stock_code):
+        stock_prefixes = ("000", "001", "002", "003", "300", "301", "600", "601", "603", "605", "688", "689",
+                          "43", "83", "87", "88", "92")
+        if (explicit_index or _market_tag(stock_code) != "cn" or not re.fullmatch(r"[0-9]{6}", stock_code)
+                or not stock_code.startswith(stock_prefixes) or stock_code.startswith("889")):
             return self._build_fundamental_block(
                 "not_supported",
-                {},
+                {"stock_flow_status": "not_supported", "sector_flow_status": "not_requested"},
                 [{"provider": "fundamental_pipeline", "result": "not_supported", "duration_ms": 0}],
                 ["not supported"],
             )
@@ -2858,12 +3059,12 @@ class DataFetcherManager:
         if timeout <= 0:
             return self._build_fundamental_block(
                 "failed",
-                {},
+                {"stock_flow_status": "budget_exhausted", "sector_flow_status": "not_requested"},
                 [{"provider": "fundamental_pipeline", "result": "failed", "duration_ms": 0}],
                 ["fundamental stage timeout"],
             )
         payload, err, cost_ms = self._run_with_retry(
-            lambda: self._fundamental_adapter.get_capital_flow(stock_code),
+            lambda: self._fundamental_adapter.get_capital_flow(source_stock_code),
             timeout,
             "capital_flow",
         )
@@ -2877,23 +3078,31 @@ class DataFetcherManager:
 
         stock_flow = payload.get("stock_flow") or {}
         sector_rankings = payload.get("sector_rankings") or {}
-        has_stock_flow = False
-        if isinstance(stock_flow, dict):
-            has_stock_flow = any(v is not None for v in stock_flow.values())
+        has_stock_flow = isinstance(stock_flow, dict) and any(
+            stock_flow.get(key) is not None for key in ("main_net_inflow", "inflow_5d", "inflow_10d", "inflow_20d")
+        )
         has_sector_rankings = bool(sector_rankings.get("top")) or bool(sector_rankings.get("bottom"))
-        adapter_status = str(payload.get("status", "not_supported"))
-        if has_stock_flow or has_sector_rankings:
+        adapter_status = payload.get("status", "failed")
+        stock_status = payload.get("stock_flow_status", "ok" if has_stock_flow else adapter_status)
+        if has_stock_flow and has_sector_rankings and stock_status == "ok":
             capital_flow_status = "ok"
-        elif adapter_status == "not_supported":
-            capital_flow_status = "not_supported"
-        else:
+        elif has_stock_flow or has_sector_rankings:
             capital_flow_status = "partial"
+        elif adapter_status in ("not_supported", "no_data"):
+            capital_flow_status = adapter_status
+        else:
+            capital_flow_status = "failed"
 
         return self._build_fundamental_block(
             capital_flow_status,
             {
-                "stock_flow": payload.get("stock_flow", {}),
-                "sector_rankings": payload.get("sector_rankings", {}),
+                "stock_flow": stock_flow,
+                "stock_flow_metadata": payload.get("stock_flow_metadata", {}),
+                "stock_flow_status": stock_status,
+                "sector_rankings": sector_rankings,
+                "sector_flow_status": payload.get("sector_flow_status", "ok" if has_sector_rankings else "no_data"),
+                "stock_flow_diagnostics": {key: payload[key] for key in ("error_kind", "http_status", "request_count")
+                                           if key in payload},
             },
             self._normalize_source_chain(
                 payload.get("source_chain", []),
@@ -3117,9 +3326,10 @@ class DataFetcherManager:
                 if not hasattr(fetcher, 'get_sector_rankings'):
                     continue
 
+                check_request_budget()
                 start = time.time()
                 try:
-                    data = fetcher.get_sector_rankings(n)
+                    data = self._call_fetcher_method(fetcher, "get_sector_rankings", n)
                     duration_ms = int((time.time() - start) * 1000)
                     if data and data[0] is not None and data[1] is not None:
                         source_chain.append(
@@ -3154,6 +3364,8 @@ class DataFetcherManager:
                         }
                     )
                     logger.warning(f"[{fetcher.name}] 获取板块排行失败: {error_reason}")
+                    if http_restricted(e):
+                        break
 
             return [], [], source_chain, last_error
 

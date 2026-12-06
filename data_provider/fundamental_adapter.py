@@ -10,10 +10,11 @@ from __future__ import annotations
 
 import logging
 import re
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
+import requests
 
 logger = logging.getLogger(__name__)
 
@@ -891,15 +892,76 @@ class AStockDataFundamentalAdapter:
         }
 
     def get_capital_flow(self, stock_code: str, top_n: int = 5) -> Dict[str, Any]:
-        """
-        获取资金流向数据（暂未实现，保留接口）。
+        """分别获取个股资金流和行业资金流排名，保留成功的数据块。"""
+        from src.core.trading_calendar import get_market_sessions_through
 
-        这个方法可以后续扩展，用于获取个股和行业资金流向。
-        """
-        return {
-            "status": "not_supported",
+        adapter = self._get_adapter()
+        flow = adapter.get_fund_flow(stock_code)
+        result = {
+            "status": "no_data",
             "stock_flow": {},
+            "stock_flow_metadata": flow.get("metadata", {}),
+            "stock_flow_status": flow.get("error_kind", flow["status"]),
             "sector_rankings": {"top": [], "bottom": []},
+            "sector_flow_status": "not_requested",
             "source_chain": [],
-            "errors": ["not_implemented"],
+            "errors": [],
         }
+        if flow["status"] in ("ok", "stale"):
+            recent = flow["data"][-20:]
+            result["stock_flow_status"] = "no_data"
+            if recent:
+                last_day = recent[-1]["date"]
+                last_amount = recent[-1]["main_net"]
+                window_status = {"1d": "complete" if last_amount is not None else "missing_value"}
+                stock_flow = {"main_net_inflow": last_amount, "date": last_day, "window_status": window_status}
+                for days in (5, 10, 20):
+                    window = recent[-days:]
+                    amounts = [row["main_net"] for row in window]
+                    if len(window) < days:
+                        state = "insufficient_rows"
+                    else:
+                        sessions = get_market_sessions_through("cn", date.fromisoformat(last_day), days)
+                        if sessions is None:
+                            state = "calendar_unverified"
+                        elif tuple(row["date"] for row in window) != sessions:
+                            state = "missing_trading_session"
+                        elif None in amounts:
+                            state = "missing_value"
+                        else:
+                            state = "complete"
+                    window_status[f"{days}d"] = state
+                    stock_flow[f"inflow_{days}d"] = sum(amounts) if state == "complete" else None
+                result["stock_flow"] = stock_flow
+                complete_count = sum(state == "complete" for state in window_status.values())
+                if complete_count:
+                    result["stock_flow_status"] = (
+                        "stale" if flow["status"] == "stale" else "ok" if complete_count == len(window_status) else "partial"
+                    )
+                    result["source_chain"].append("capital_stock:eastmoney_push2his")
+        if flow.get("error"):
+            result["errors"].append(f"个股资金流：{flow['error']}")
+        for key in ("error_kind", "http_status", "request_count"):
+            if key in flow:
+                result[key] = flow[key]
+        if flow.get("error_kind", flow["status"]) in ("restricted", "cooldown", "budget_exhausted"):
+            result["status"] = "partial" if result["source_chain"] else "error"
+            return result
+
+        try:
+            result["sector_rankings"] = adapter.industry_fund_flow(top_n)
+        except (RuntimeError, ValueError, requests.RequestException) as exc:
+            result["errors"].append(f"行业板块资金流：{exc}")
+            result["sector_flow_status"] = adapter._eastmoney_error(exc, []).get("error_kind", "error")
+        else:
+            if result["sector_rankings"]["top"] or result["sector_rankings"]["bottom"]:
+                result["sector_flow_status"] = "ok"
+                result["source_chain"].append("capital_sector:eastmoney_bkzj")
+            else:
+                result["sector_flow_status"] = "no_data"
+
+        if result["source_chain"]:
+            result["status"] = "ok" if result["stock_flow_status"] == result["sector_flow_status"] == "ok" else "partial"
+        elif result["errors"]:
+            result["status"] = "error"
+        return result

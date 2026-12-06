@@ -190,6 +190,33 @@ def get_tool_registry():
     for tool_fn in ALL_DATA_TOOLS + ALL_ANALYSIS_TOOLS + ALL_SEARCH_TOOLS + ALL_MARKET_TOOLS + ALL_BACKTEST_TOOLS:
         registry.register(tool_fn)
 
+    from data_provider.shared_workspace import shared_enabled
+
+    if shared_enabled("baostock_quarterly"):
+        from src.agent.tools.data_tools import get_quarterly_financial_indicators_tool
+
+        registry.register(get_quarterly_financial_indicators_tool)
+
+    if shared_enabled("baostock_valuation_history"):
+        from src.agent.tools.data_tools import get_valuation_history_tool
+
+        registry.register(get_valuation_history_tool)
+
+    if shared_enabled("baostock_history_minute"):
+        from src.agent.tools.data_tools import get_historical_minute_bars_tool
+
+        registry.register(get_historical_minute_bars_tool)
+
+    if shared_enabled("tdx_postclose_market"):
+        from src.agent.tools.market_tools import get_postclose_market_session_tool
+
+        registry.register(get_postclose_market_session_tool)
+
+    if shared_enabled("tdx_archived_security"):
+        from src.agent.tools.data_tools import get_archived_security_snapshot_tool
+
+        registry.register(get_archived_security_snapshot_tool)
+
     _TOOL_REGISTRY = registry
     logger.info("[AgentFactory] ToolRegistry cached (%d tools)", len(registry._tools) if hasattr(registry, "_tools") else -1)
     return _TOOL_REGISTRY

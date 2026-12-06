@@ -31,6 +31,8 @@ class IntelAgent(BaseAgent):
         "get_capital_flow",
         "get_margin_data",
     ]
+    optional_tool_names = ("get_postclose_market_session", "get_quarterly_financial_indicators",
+                           "get_valuation_history")
 
     def system_prompt(self, ctx: AgentContext) -> str:
         return """\
@@ -48,6 +50,10 @@ announcements (公司公告), market analysis, risk checks, and earnings outlook
 capital inflow/outflow data and include it in your analysis
 4. Classify positive catalysts and risk alerts
 5. Assess overall sentiment
+
+For an explicitly requested historical session or financial period, use the corresponding archived market,
+historical valuation or quarterly finance tool when available. Use capital-flow values only when the tool
+reports them, and keep the actual trading date and historical mode in the opinion.
 
 ## Risk Detection Priorities
 - Insider / major shareholder sell-downs (减持)

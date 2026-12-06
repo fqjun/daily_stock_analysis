@@ -240,7 +240,8 @@ def _handle_get_realtime_quote(stock_code: str) -> dict:
         return {
             "error": f"No realtime quote available for {stock_code}",
             "retriable": False,
-            "note": "All data sources unavailable (network or circuit-breaker). Skip this tool and proceed with historical data only.",
+            "status": "unavailable",
+            "note": "No source delivered a quote. Historical results carry their own data dates.",
         }
 
     return {
@@ -264,13 +265,21 @@ def _handle_get_realtime_quote(stock_code: str) -> dict:
         "circ_mv": quote.circ_mv,
         "change_60d": quote.change_60d,
         "source": quote.source.value if hasattr(quote.source, 'value') else str(quote.source),
+        "trade_date": getattr(quote, "trade_date", None),
+        "as_of": getattr(quote, "as_of", None),
+        "market": getattr(quote, "market", None),
+        "data_mode": getattr(quote, "data_mode", None) or "snapshot",
+        "volume_unit": getattr(quote, "volume_unit", None),
+        "amount_unit": getattr(quote, "amount_unit", None),
+        **({"provenance": quote.provenance} if getattr(quote, "provenance", None) else {}),
     }
 
 
 get_realtime_quote_tool = ToolDefinition(
     name="get_realtime_quote",
     description="Get real-time stock quote including price, change%, volume ratio, "
-                "turnover rate, PE, PB, market cap. Returns live market data.",
+                "turnover rate, PE, PB, market cap and the provider's quote time when available. "
+                "A snapshot with no verified time must not be described as current.",
     parameters=[
         ToolParameter(
             name="stock_code",
@@ -287,12 +296,23 @@ get_realtime_quote_tool = ToolDefinition(
 # get_daily_history
 # ============================================================
 
-def _handle_get_daily_history(stock_code: str, days: int = 60) -> dict:
+def _handle_get_daily_history(stock_code: str, days: int = 60, bse_archive_end: Optional[str] = None) -> dict:
     """Get daily OHLCV history data."""
     effective_days, metadata = _normalize_history_days(days)
 
-    from src.services.history_loader import load_history_df
-    df, source = load_history_df(stock_code, days=effective_days)
+    if bse_archive_end is not None:
+        from data_provider.base import DataFetchError, DataFetcherManager
+
+        try:
+            df, source = DataFetcherManager.get_bse_archive_daily_data(
+                stock_code, end_date=bse_archive_end, count=effective_days,
+            )
+        except DataFetchError as exc:
+            return _append_history_metadata({"error": str(exc), "code": stock_code,
+                                             "requested_end": bse_archive_end, "data_mode": "historical"}, metadata)
+    else:
+        from src.services.history_loader import load_history_df
+        df, source = load_history_df(stock_code, days=effective_days)
 
     if df is None or df.empty:
         return _append_history_metadata(
@@ -300,7 +320,7 @@ def _handle_get_daily_history(stock_code: str, days: int = 60) -> dict:
             metadata,
         )
 
-    if source != "db_cache":
+    if source != "db_cache" and bse_archive_end is None:
         _, normalized_code = _history_code_candidates(stock_code)
         try:
             saved_count = _get_db().save_daily_data(df, normalized_code, source)
@@ -318,7 +338,10 @@ def _handle_get_daily_history(stock_code: str, days: int = 60) -> dict:
             )
 
     # Convert DataFrame to list of dicts (last N records)
-    records = df.tail(min(effective_days, len(df))).to_dict(orient="records")
+    recent = df.tail(min(effective_days, len(df)))
+    if bse_archive_end is not None:
+        recent = recent.astype(object).where(recent.notna(), None)
+    records = recent.to_dict(orient="records")
     # Ensure date is string
     for r in records:
         if "date" in r:
@@ -327,10 +350,14 @@ def _handle_get_daily_history(stock_code: str, days: int = 60) -> dict:
     response_code = stock_code
     if source == "db_cache" and records:
         response_code = records[-1].get("code") or response_code
+    provenance = dict(df.attrs) if bse_archive_end is not None else df.attrs.get("market_data")
+    trace = {"market_data": provenance} if isinstance(provenance, dict) else {}
 
     return _append_history_metadata({
         "code": response_code,
         "source": source,
+        "data_mode": "historical",
+        "data_end": records[-1].get("date") if records else None,
         "cache_hit": source == "db_cache",
         "requested_days": effective_days,
         "effective_days": effective_days,
@@ -338,13 +365,15 @@ def _handle_get_daily_history(stock_code: str, days: int = 60) -> dict:
         "partial_cache": source == "db_cache" and len(records) < effective_days,
         "total_records": len(records),
         "data": records,
+        **trace,
     }, metadata)
 
 
 get_daily_history_tool = ToolDefinition(
     name="get_daily_history",
-    description="Get daily OHLCV (open, high, low, close, volume) historical data "
-                "with MA5/MA10/MA20 indicators. Returns the last N trading days.",
+    description="Get daily OHLCV (open, high, low, close, volume) historical data. "
+                "The default route includes MA5/MA10/MA20. The optional dated BSE archive route "
+                "returns unadjusted bars and archive provenance.",
     parameters=[
         ToolParameter(
             name="stock_code",
@@ -357,6 +386,13 @@ get_daily_history_tool = ToolDefinition(
             description="Number of trading days to fetch (default: 60)",
             required=False,
             default=60,
+        ),
+        ToolParameter(
+            name="bse_archive_end",
+            type="string",
+            description="Optional YYYY-MM-DD end for local unadjusted BSE archive bars. "
+                        "Returns archived OHLCV and provenance without updating the normal daily history cache.",
+            required=False,
         ),
     ],
     handler=_handle_get_daily_history,
@@ -644,16 +680,18 @@ def _handle_get_capital_flow(stock_code: str) -> dict:
             "error": f"capital flow fetch failed: {exc}",
         }
 
-    status = ctx.get("status", "not_supported")
+    status = ctx.get("status", "failed")
     if status == "not_supported":
         return {
             "stock_code": stock_code,
             "status": "not_supported",
+            "stock_flow_status": "not_supported",
             "note": "Capital flow data is only available for A-share stocks (not ETFs/indices).",
         }
 
     data = ctx.get("data", {})
     stock_flow = data.get("stock_flow") or {}
+    metadata = data.get("stock_flow_metadata") or {}
     sector_rankings = data.get("sector_rankings") or {}
     errors = ctx.get("errors") or []
 
@@ -663,6 +701,22 @@ def _handle_get_capital_flow(stock_code: str) -> dict:
         "main_net_inflow": stock_flow.get("main_net_inflow"),
         "inflow_5d": stock_flow.get("inflow_5d"),
         "inflow_10d": stock_flow.get("inflow_10d"),
+        "inflow_20d": stock_flow.get("inflow_20d"),
+        "trade_date": metadata.get("trade_date", stock_flow.get("date")),
+        "as_of": metadata.get("as_of"),
+        "as_of_precision": metadata.get("as_of_precision"),
+        "timezone": metadata.get("timezone"),
+        "market": metadata.get("market"),
+        "market_code": metadata.get("market_code"),
+        "security_code": metadata.get("security_code"),
+        "source": metadata.get("source"),
+        "source_url": metadata.get("source_url"),
+        "amount_unit": metadata.get("amount_unit"),
+        "data_mode": metadata.get("data_mode"),
+        "window_status": stock_flow.get("window_status", {}),
+        "stock_flow_status": data.get("stock_flow_status", status),
+        "sector_flow_status": data.get("sector_flow_status", "unknown"),
+        "stock_flow_diagnostics": data.get("stock_flow_diagnostics", {}),
         "sector_rankings": {
             "top_inflow_sectors": sector_rankings.get("top", [])[:3],
             "top_outflow_sectors": sector_rankings.get("bottom", [])[:3],
@@ -675,8 +729,8 @@ get_capital_flow_tool = ToolDefinition(
     name="get_capital_flow",
     description=(
         "Get main-force (主力) capital flow data for an A-share stock. "
-        "Returns today's net inflow, 5-day and 10-day cumulative inflows, "
-        "and top sector-level capital flow rankings. "
+        "Returns the latest available historical daily net inflow, 5/10/20-session totals when complete, "
+        "data date and source, and separate sector-level capital flow rankings. "
         "Only supported for A-share individual stocks (not ETFs, indices, HK, or US stocks)."
     ),
     parameters=[
@@ -757,3 +811,132 @@ get_margin_data_tool = ToolDefinition(
 
 
 ALL_DATA_TOOLS.append(get_margin_data_tool)
+
+
+def _handle_get_quarterly_financial_indicators(stock_code: str, year: int, quarter: int) -> dict:
+    try:
+        return _get_fetcher_manager().get_quarterly_financial_indicators(stock_code, year, quarter)
+    except ValueError:
+        return {"stock_code": stock_code, "status": "error", "reason": "invalid_report_year_or_quarter"}
+    except Exception as exc:
+        logger.warning("BaoStock report lookup failed for %s (%s)", stock_code, type(exc).__name__)
+        return {"stock_code": stock_code, "status": getattr(exc, "status", "error"),
+                "reason": getattr(exc, "reason", "quarterly_fetch_failed")}
+
+
+get_quarterly_financial_indicators_tool = ToolDefinition(
+    name="get_quarterly_financial_indicators",
+    description=(
+        "Get BaoStock historical quarterly financial indicators for a specified report period for an SSE/SZSE "
+        "A-share. Returns the latest provider revision, publication dates, units and missing fields. "
+        "This covers selected profitability, balance and cash-flow ratios and numbers. "
+        "Requires the optional local baostock_quarterly workspace capability."
+    ),
+    parameters=[
+        ToolParameter("stock_code", "string", "Market-qualified A-share code, e.g. '600519.SH'"),
+        ToolParameter("year", "integer", "Report year, from 2007"),
+        ToolParameter("quarter", "integer", "Report quarter, from 1 through 4"),
+    ],
+    handler=_handle_get_quarterly_financial_indicators,
+    category="data",
+)
+
+
+def _handle_get_valuation_history(stock_code: str, start_date: str, end_date: str) -> dict:
+    try:
+        return _get_fetcher_manager().get_valuation_history(stock_code, start_date, end_date)
+    except Exception as exc:
+        logger.warning("BaoStock valuation lookup failed for %s (%s)", stock_code, type(exc).__name__)
+        return {"stock_code": stock_code, "status": getattr(exc, "status", "error"),
+                "reason": getattr(exc, "reason", "valuation_history_fetch_failed")}
+
+
+get_valuation_history_tool = ToolDefinition(
+    name="get_valuation_history",
+    description=(
+        "Get past BaoStock PE TTM, PB MRQ, PS TTM, price-to-cash-flow TTM and turnover for an SSE/SZSE A-share "
+        "over an inclusive window of up to 92 calendar days. Returns unadjusted closes, actual trading dates, "
+        "units, missing field counts and the original collection time. Use actual data dates when citing it. "
+        "The latest provider revision is returned and may differ from values known on each historical date. "
+        "Requires the optional local baostock_valuation_history workspace capability."
+    ),
+    parameters=[
+        ToolParameter("stock_code", "string", "Market-qualified A-share code, e.g. '600519.SH'"),
+        ToolParameter("start_date", "string", "First date (YYYY-MM-DD, inclusive)"),
+        ToolParameter("end_date", "string", "Last date (YYYY-MM-DD, inclusive, before today in China)"),
+    ],
+    handler=_handle_get_valuation_history,
+    category="data",
+)
+
+
+def _handle_get_historical_minute_bars(stock_code: str, end_date: str, start_date: Optional[str] = None,
+                                      period: int = 5, count: int = 48) -> dict:
+    try:
+        return _get_fetcher_manager().get_historical_minute_bars(stock_code, start_date, end_date, period, count)
+    except ValueError:
+        return {"stock_code": stock_code, "status": "error", "reason": "invalid_historical_minute_request"}
+    except Exception as exc:
+        logger.warning("BaoStock historical minutes failed for %s (%s)", stock_code, type(exc).__name__)
+        return {"stock_code": stock_code, "status": getattr(exc, "status", "error"),
+                "reason": getattr(exc, "reason", "historical_minute_fetch_failed"),
+                **getattr(exc, "details", {})}
+
+
+get_historical_minute_bars_tool = ToolDefinition(
+    name="get_historical_minute_bars",
+    description=(
+        "Get BaoStock unadjusted minute OHLCV for an SSE/SZSE A-share in a specified past date window "
+        "(at most 180 calendar days). The eligible dates end before today in China. "
+        "Returns up to count records at 5, 15, 30 or 60 minute resolution, with actual cutoff, timestamp, "
+        "volume in shares, value in CNY, and session coverage. Use solely as historical data. "
+        "Requires the optional local baostock_history_minute workspace capability."
+    ),
+    parameters=[
+        ToolParameter("stock_code", "string", "Market-qualified A-share code, e.g. '600519.SH'"),
+        ToolParameter("end_date", "string", "Last date (YYYY-MM-DD, inclusive, before today in China)"),
+        ToolParameter("start_date", "string", "Optional first date (YYYY-MM-DD, inclusive); omit for a recent tail",
+                      required=False),
+        ToolParameter("period", "integer", "Minutes per bar (5, 15, 30 or 60)", required=False, default=5),
+        ToolParameter("count", "integer", "Maximum returned records (1–320)", required=False, default=48),
+    ],
+    handler=_handle_get_historical_minute_bars,
+    category="data",
+)
+
+
+def _handle_get_archived_security_snapshot(stock_code: str, trade_date: str, as_of: str, kind: str) -> dict:
+    from data_provider.shared_workspace import shared_enabled, workspace_module
+
+    if not shared_enabled("tdx_archived_security"):
+        return {"status": "not_enabled", "reason": "tdx_archived_security_disabled", "upstream_calls": 0}
+    try:
+        archive = workspace_module("stock_data_shared.security_history")
+        return archive.archived_security(stock_code, trade_date, as_of, kind)
+    except Exception as exc:
+        logger.warning("Archive security snapshot failed (%s)", type(exc).__name__)
+        return {"status": "error", "reason": getattr(exc, "reason", "security_archive_unavailable"),
+                "upstream_calls": 0}
+
+
+get_archived_security_snapshot_tool = ToolDefinition(
+    name="get_archived_security_snapshot",
+    description=(
+        "Read dated security evidence from local TDX, issuer disclosures and archived BaoStock flags. "
+        "Returns unadjusted OHLC, reference close and units when a trade is verified, plus date-effective "
+        "master facts and exact A-share capitalization where known. Use the reported observation date "
+        "and evidence availability time. A historical_status partial result contains dated status evidence "
+        "with no verified price bar. Treat BaoStock flags as provider observations. A zero-volume "
+        "observation alone does not establish suspension. "
+        "No market data service is called. Requires the optional tdx_archived_security workspace capability."
+    ),
+    parameters=[
+        ToolParameter("stock_code", "string", "Six digits with exchange suffix, e.g. '600519.SH' or '920045.BJ'"),
+        ToolParameter("trade_date", "string", "Requested historical date (YYYY-MM-DD)"),
+        ToolParameter("as_of", "string", "Evidence cutoff (ISO datetime with offset, e.g. 2026-12-06T12:00:00+08:00)"),
+        ToolParameter("kind", "string", "Security type; required to distinguish overlapping codes",
+                      enum=["a_share", "etf", "index"]),
+    ],
+    handler=_handle_get_archived_security_snapshot,
+    category="data",
+)

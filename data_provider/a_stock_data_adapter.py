@@ -32,6 +32,9 @@ import pandas as pd
 import requests
 import urllib.request
 
+from .request_budget import check_request_budget, http_restricted, request_timeout
+from .shared_workspace import shared_cache_for, workspace_module
+
 logger = logging.getLogger(__name__)
 
 # =============================================================================
@@ -41,17 +44,43 @@ logger = logging.getLogger(__name__)
 # 市场前缀规则
 def get_prefix(code: str) -> str:
     """6位代码 → 市场前缀"""
-    if code.startswith(("6", "9")):
-        return "sh"
-    elif code.startswith("8"):
+    if code.startswith(("4", "8", "92")):
         return "bj"
-    else:
-        return "sz"
+    if code.startswith(("5", "6", "9")):
+        return "sh"
+    return "sz"
+
+
+_CN_SECURITY = re.compile(
+    r"(?:(sh|sz|bj|ss)\.?([0-9]{6})|([0-9]{6})(?:\.(sh|sz|bj|ss|xshg|xshe))?)",
+    re.IGNORECASE,
+)
+
+
+def _cn_security(code: str) -> Tuple[str, str]:
+    """Return the exchange and six-digit code without losing explicit index routing."""
+    parsed = _CN_SECURITY.fullmatch(code.strip())
+    if not parsed:
+        raise ValueError(f"无效的沪深北证券代码: {code!r}")
+    prefix, prefix_code, bare_code, suffix = parsed.groups()
+    digits = prefix_code or bare_code
+    market = (prefix or suffix or "").lower()
+    market = {"ss": "sh", "xshg": "sh", "xshe": "sz"}.get(market, market)
+    natural = get_prefix(digits)
+    if market and market != natural and not (market == "sh" and digits.startswith("000")):
+        raise ValueError(f"证券代码 {code!r} 的市场标识与号段不一致")
+    return market or natural, digits
+
+
+def _eastmoney_secid(code: str) -> str:
+    market, digits = _cn_security(code)
+    return f"{int(market == 'sh')}.{digits}"
 
 
 # 东财共用 Helper
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
 DATACENTER_URL = "https://datacenter-web.eastmoney.com/api/data/v1/get"
+STOCK_FLOW_HISTORY_URL = "https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get"
 
 EM_SESSION = requests.Session()
 EM_SESSION.headers.update({"User-Agent": UA})
@@ -62,13 +91,96 @@ _em_last_call = [0.0]
 def em_get(url: str, params: dict = None, headers: dict = None,
            timeout: int = 15, **kwargs):
     """东财统一请求入口：自动节流 + 复用 session + 默认 UA。"""
+    check_request_budget()
     wait = EM_MIN_INTERVAL - (time.time() - _em_last_call[0])
     if wait > 0:
         time.sleep(wait + random.uniform(0.1, 0.5))
+    timeout = request_timeout(timeout)
     try:
+        from .shared_workspace import shared_cache_for
+        coordinated = shared_cache_for("eastmoney_protection")
+        if coordinated is not None:
+            from .eastmoney_requests import protected_request
+            kwargs["allow_redirects"] = False
+            if kwargs.get("verify") is False:
+                raise ValueError("共享东财请求要求 TLS 证书校验")
+            kwargs.setdefault("verify", True)
+            return protected_request(
+                lambda: EM_SESSION.get(url, params=params, headers=headers, timeout=request_timeout(timeout), **kwargs),
+                url, coordinated, interval=EM_MIN_INTERVAL,
+            )
         return EM_SESSION.get(url, params=params, headers=headers, timeout=timeout, **kwargs)
     finally:
         _em_last_call[0] = time.time()
+
+
+class _EastmoneyPayloadError(RuntimeError):
+    def __init__(self, message: str, kind: str = "parse_error"):
+        super().__init__(message)
+        self.kind = kind
+
+
+def _eastmoney_json(response, endpoint: str, callback: Optional[str] = None,
+                    *, allow_jsonp: bool = False) -> dict:
+    """Validate HTTP status and decode JSON or the expected JSONP callback."""
+    response.raise_for_status()
+    try:
+        if callback is None:
+            try:
+                payload = response.json()
+            except ValueError:
+                if not allow_jsonp:
+                    raise
+                payload = None
+        if callback is not None or (allow_jsonp and payload is None):
+            text = response.text.strip().removeprefix("\ufeff").strip()
+            name = (re.escape(callback) if callback is not None else
+                    r"[$A-Z_a-z][\w$]*(?:\.[$A-Z_a-z][\w$]*)*")
+            match = re.fullmatch(rf"{name}\s*\((.*)\)\s*;?", text, re.DOTALL)
+            if match is None:
+                raise ValueError("unexpected JSONP callback")
+            payload = json.loads(match[1])
+    except ValueError as exc:
+        raise _EastmoneyPayloadError(f"东财 {endpoint} 返回的内容不是有效的 JSON/JSONP") from exc
+    if not isinstance(payload, dict):
+        raise _EastmoneyPayloadError(f"东财 {endpoint} 返回内容不是 JSON 对象")
+    return payload
+
+
+def _eastmoney_data(url: str, params: dict, headers: dict, timeout: int,
+                    *, allow_jsonp: bool = False) -> Optional[dict]:
+    payload = _eastmoney_json(em_get(url, params=params, headers=headers, timeout=timeout), url,
+                             allow_jsonp=allow_jsonp)
+    if str(payload.get("rc")) != "0" or payload.get("success") is False:
+        raise _EastmoneyPayloadError(
+            f"东财 {url} 返回异常 (rc={payload.get('rc')}, secid={params.get('secid')})", "business_error",
+        )
+    if "data" not in payload:
+        raise _EastmoneyPayloadError(f"东财 {url} 缺少 data 字段")
+    data = payload["data"]
+    if data is not None and not isinstance(data, dict):
+        raise _EastmoneyPayloadError(f"东财 {url} 的 data 字段格式异常")
+    return data
+
+
+def _eastmoney_error(exc: Exception, data: Any) -> dict:
+    """Keep the legacy error envelope and identify what prevented data delivery."""
+    result = {"status": "error", "data": data, "error": str(exc)}
+    if getattr(exc, "status", None) == "cooldown":
+        result.update(error_kind="cooldown", request_count=0)
+    elif http_restricted(exc):
+        result["error_kind"] = "restricted"
+    elif isinstance(exc, requests.HTTPError):
+        result["error_kind"] = "http_error"
+    elif isinstance(exc, requests.RequestException):
+        result["error_kind"] = "network_error"
+    elif isinstance(exc, TimeoutError):
+        result["error_kind"] = "budget_exhausted"
+    elif isinstance(exc, _EastmoneyPayloadError):
+        result["error_kind"] = exc.kind
+    if isinstance(exc, requests.HTTPError) and exc.response is not None:
+        result["http_status"] = exc.response.status_code
+    return result
 
 
 def eastmoney_datacenter(report_name: str, columns: str = "ALL",
@@ -81,11 +193,23 @@ def eastmoney_datacenter(report_name: str, columns: str = "ALL",
         "sortColumns": sort_columns, "sortTypes": sort_types,
         "source": "WEB", "client": "WEB",
     }
-    r = em_get(DATACENTER_URL, params=params, timeout=15)
-    d = r.json()
-    if d.get("result") and d["result"].get("data"):
-        return d["result"]["data"]
-    return []
+    payload = _eastmoney_json(em_get(DATACENTER_URL, params=params, timeout=15), report_name)
+    code, result = str(payload.get("code")), payload.get("result")
+    if code == "9201" and result is None and payload.get("success") is not True:
+        return []
+    if code != "0" or payload.get("success") is False:
+        raise RuntimeError(f"东财数据中心 {report_name} 返回业务错误 (code={code})")
+    rows = result.get("data") if isinstance(result, dict) else None
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise RuntimeError(f"东财数据中心 {report_name} 缺少有效 result.data 列表")
+    if not rows and result.get("count") not in (None, 0, "0"):
+        raise RuntimeError(f"东财数据中心 {report_name} 返回空首页，但记录数不为零")
+    match = re.search(r'\((SECURITY_CODE|SCODE)="([0-9]{6})"\)', filter_str)
+    if match is not None:
+        key, expected = match.groups()
+        if any(key in row and str(row[key]) != expected for row in rows):
+            raise RuntimeError(f"东财数据中心 {report_name} 返回了其他证券 (预期 {expected})")
+    return rows
 
 
 # =============================================================================
@@ -94,14 +218,16 @@ def eastmoney_datacenter(report_name: str, columns: str = "ALL",
 
 def tencent_quote(codes: list) -> dict:
     """批量拉取腾讯财经实时行情。"""
-    prefixed = []
-    for c in codes:
-        if c.startswith(("6", "9")):
-            prefixed.append(f"sh{c}")
-        elif c.startswith("8"):
-            prefixed.append(f"bj{c}")
-        else:
-            prefixed.append(f"sz{c}")
+    prefixed = ["".join(_cn_security(code)) for code in codes]
+
+    configured = shared_cache_for("tencent_quote")
+    if configured:
+        if len({symbol[2:] for symbol in prefixed}) != len(set(prefixed)):
+            raise ValueError("腾讯行情旧字典接口无法表示跨市场同号，请按市场分别查询")
+        adapter = workspace_module("stock_data_shared.tencent_quote")
+        rows = adapter.snapshot_rows(prefixed, configured, before_start=check_request_budget,
+                                     request_timeout=request_timeout)
+        return {symbol[2:]: adapter.project_quote(row) for symbol, row in rows.items()}
 
     url = "https://qt.gtimg.cn/q=" + ",".join(prefixed)
     req = urllib.request.Request(url)
@@ -115,8 +241,14 @@ def tencent_quote(codes: list) -> dict:
             continue
         key = line.split("=")[0].split("_")[-1]
         vals = line.split('"')[1].split("~")
+        if vals == [""]:
+            continue
+        if key in prefixed and len(vals) < 53:
+            raise RuntimeError("腾讯行情返回了不完整的记录")
         if len(vals) < 53:
             continue
+        if key not in prefixed or vals[2] != key[2:]:
+            raise RuntimeError("腾讯行情返回了其他证券")
         code = key[2:]
         result[code] = {
             "name":         vals[1],
@@ -131,8 +263,8 @@ def tencent_quote(codes: list) -> dict:
             "turnover_pct": float(vals[38]) if vals[38] else 0,
             "pe_ttm":       float(vals[39]) if vals[39] else 0,
             "amplitude_pct":float(vals[43]) if vals[43] else 0,
-            "mcap_yi":      float(vals[44]) if vals[44] else 0,
-            "float_mcap_yi":float(vals[45]) if vals[45] else 0,
+            "float_mcap_yi":float(vals[44]) if vals[44] else 0,  # 零基下标，单位亿元
+            "mcap_yi":      float(vals[45]) if vals[45] else 0,
             "pb":           float(vals[46]) if vals[46] else 0,
             "limit_up":     float(vals[47]) if vals[47] else 0,
             "limit_down":   float(vals[48]) if vals[48] else 0,
@@ -331,52 +463,73 @@ def _load_northbound_history(n: int = 20) -> pd.DataFrame:
     return df.tail(n)
 
 
-_BAIDU_PAE_HEADERS = {
-    "Host": "finance.pae.baidu.com",
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/117.0.0.0",
-    "Accept": "application/vnd.finance-web.v1+json",
-    "Origin": "https://gushitong.baidu.com",
-    "Referer": "https://gushitong.baidu.com/",
-}
+def _eastmoney_board_rows(secid: str, spt: int, fields: str) -> list:
+    url = "https://push2.eastmoney.com/api/qt/slist/get"
+    params = {"secid": secid, "spt": spt, "pi": 0, "pz": 200, "po": 1,
+              "fltt": 2, "invt": 2, "fields": fields}
+    data = _eastmoney_data(url, params, {"Referer": "https://quote.eastmoney.com/"}, 15)
+    return [] if data is None else _eastmoney_diff(data)
 
 
-def baidu_concept_blocks(code: str) -> dict:
-    """百度股市通概念板块归属。"""
-    url = (
-        f"https://finance.pae.baidu.com/api/getrelatedblock"
-        f"?code={code}&market=ab"
-        f"&typeCode=all&finClientType=pc"
-    )
-    r = requests.get(url, headers=_BAIDU_PAE_HEADERS, timeout=10)
-    d = r.json()
-    if str(d.get("ResultCode", -1)) != "0":
-        raise RuntimeError(f"百度PAE错误: {d}")
+def _eastmoney_diff(data: dict) -> list:
+    rows = data.get("diff")
+    if "diff" in data and rows is None and data.get("total") in (0, "0"):
+        return []
+    if isinstance(rows, dict):
+        rows = list(rows.values())
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise RuntimeError("东财板块归属的 diff 字段格式异常")
+    return rows
 
-    result = {"industry": [], "concept": [], "region": [], "concept_tags": []}
-    for block in d.get("Result", []):
-        block_type = block.get("type", "")
-        for item in block.get("list", []):
-            entry = {
-                "name": item.get("name", ""),
-                "change_pct": item.get("increase", ""),
-                "desc": item.get("desc", ""),
-            }
-            if "行业" in block_type:
-                result["industry"].append(entry)
-            elif "概念" in block_type:
-                result["concept"].append(entry)
-                result["concept_tags"].append(entry["name"])
-            elif "地域" in block_type:
-                result["region"].append(entry)
+
+def eastmoney_concept_blocks(code: str) -> dict:
+    """获取全部板块归属，并按东财个股标签填充原有的分类字段。"""
+    secid = _eastmoney_secid(code)
+    rows = _eastmoney_board_rows(secid, 3, "f12,f14,f3,f128")
+    boards = [
+        {"name": row["f14"], "code": row["f12"], "change_pct": row.get("f3", ""),
+         "lead_stock": row.get("f128", ""), "desc": ""}
+        for row in rows
+    ]
+    result = {"industry": [], "concept": [], "region": [], "concept_tags": [], "boards": boards}
+    if not boards:
+        return result
+    try:
+        stock_rows = _eastmoney_board_rows(secid, 1, "f12,f100,f102,f103")
+        digits = secid.partition(".")[2]
+        stock = next(row for row in stock_rows if row.get("f12") == digits)
+    except (requests.RequestException, RuntimeError, StopIteration) as exc:
+        result["classification_error"] = str(exc) or "东财没有返回该证券的板块分类字段"
+        return result
+
+    for category, field in (("industry", "f100"), ("region", "f102"), ("concept", "f103")):
+        names = {name.strip() for name in str(stock.get(field) or "").split(",")} - {"", "-"}
+        result[category] = [board for board in boards if board["name"] in names]
+    result["concept_tags"] = [board["name"] for board in result["concept"]]
     return result
 
 
+def industry_fund_flow(top_n: int = 5) -> dict:
+    """data/bkzj 的行业 f174 排名前 N，单位元，时间窗口尚未核实。"""
+    url = "https://data.eastmoney.com/dataapi/bkzj/getbkzj"
+    data = _eastmoney_data(url, {"key": "f174", "code": "m:90+t:2"},
+                           {"Referer": "https://data.eastmoney.com/"}, 8)
+    if data is None:
+        raise RuntimeError("东财行业资金流缺少 data 对象")
+    rows = [
+        {"name": row["f14"], "net_inflow": float(row["f174"])}
+        for row in _eastmoney_diff(data)
+        if row.get("f14") and row.get("f174") not in (None, "", "-")
+    ]
+    rows.sort(key=lambda row: row["net_inflow"], reverse=True)
+    return {"top": rows[:top_n], "bottom": list(reversed(rows))[:top_n]}
+
+
 def eastmoney_fund_flow_minute(code: str) -> list:
-    """个股资金流向（分钟级，当日盘中）。单位: 元"""
-    secid = f"1.{code}" if code.startswith("6") else f"0.{code}"
+    """个股分钟资金流。每行是截至该分钟的当日累计净额，单位为元。"""
     url = "https://push2.eastmoney.com/api/qt/stock/fflow/kline/get"
     params = {
-        "secid": secid, "klt": 1,
+        "secid": _eastmoney_secid(code), "klt": 1,
         "fields1": "f1,f2,f3,f7",
         "fields2": "f51,f52,f53,f54,f55,f56,f57",
     }
@@ -385,26 +538,8 @@ def eastmoney_fund_flow_minute(code: str) -> list:
         "Referer": "https://quote.eastmoney.com/",
         "Origin": "https://quote.eastmoney.com",
     }
-    try:
-        r = em_get(url, params=params, headers=headers, timeout=10)
-        d = r.json()
-    except Exception as e:
-        logger.warning(f"push2 资金流请求失败: {e}")
-        return []
-
-    rows = []
-    for line in d.get("data", {}).get("klines", []):
-        parts = line.split(",")
-        if len(parts) >= 6:
-            rows.append({
-                "time": parts[0],
-                "main_net": float(parts[1]),
-                "small_net": float(parts[2]),
-                "mid_net": float(parts[3]),
-                "large_net": float(parts[4]),
-                "super_net": float(parts[5]),
-            })
-    return rows
+    data = _eastmoney_data(url, params, headers, 10, allow_jsonp=True)
+    return _fund_flow_rows(data, "time", params["secid"])
 
 
 def dragon_tiger_board(code: str, trade_date: str, look_back: int = 30) -> dict:
@@ -522,9 +657,10 @@ def industry_comparison(top_n: int = 20) -> dict:
         "fields": "f2,f3,f4,f12,f13,f14,f104,f105,f128,f136,f140,f141,f207",
     }
     headers = {"User-Agent": UA}
-    r = em_get(url, params=params, headers=headers, timeout=15)
-    d = r.json()
-    items = d.get("data", {}).get("diff", [])
+    data = _eastmoney_data(url, params, headers, 15)
+    if data is None:
+        raise RuntimeError("东财行业排名缺少 data 对象")
+    items = _eastmoney_diff(data)
     if not items:
         return {"top": [], "bottom": [], "total": 0}
 
@@ -678,10 +814,8 @@ def dividend_history(code: str, page_size: int = 20) -> list:
 
 def stock_fund_flow_120d(code: str) -> list:
     """个股资金流（日级，最近120个交易日）。单位: 元"""
-    market_code = 1 if code.startswith("6") else 0
-    url = "https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get"
     params = {
-        "secid": f"{market_code}.{code}",
+        "secid": _eastmoney_secid(code),
         "fields1": "f1,f2,f3,f7",
         "fields2": "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61,f62,f63,f64,f65",
         "lmt": "120",
@@ -691,32 +825,74 @@ def stock_fund_flow_120d(code: str) -> list:
         "Referer": "https://quote.eastmoney.com/",
         "Origin": "https://quote.eastmoney.com",
     }
-    try:
-        r = em_get(url, params=params, headers=headers, timeout=15)
-        d = r.json()
-    except Exception as e:
-        logger.warning(f"push2 资金流请求失败: {e}")
-        return []
-    klines = d.get("data", {}).get("klines", [])
+    data = _eastmoney_data(STOCK_FLOW_HISTORY_URL, params, headers, 15, allow_jsonp=True)
+    return _fund_flow_rows(data, "date", params["secid"])
 
+
+def _fund_flow_rows(data: Optional[dict], time_key: str, secid: str) -> list:
+    from decimal import Decimal, InvalidOperation
+
+    if data is None:  # rc=0 且显式 data:null 是此端点的空响应
+        return []
+    market, _, code = secid.partition(".")
+    if ("code" in data and str(data["code"]) != code
+            or "market" in data and str(data["market"]) != market):
+        raise _EastmoneyPayloadError(f"东财资金流返回了其他证券 (预期 {secid})")
+    klines = data.get("klines")
+    if not isinstance(klines, list):
+        raise _EastmoneyPayloadError("东财资金流的 klines 字段格式异常")
+    if klines and ("code" not in data or "market" not in data):
+        raise _EastmoneyPayloadError(f"东财资金流缺少证券身份 (预期 {secid})")
+    minute = time_key == "time"
+    time_format = "%Y-%m-%d %H:%M" if minute else "%Y-%m-%d"
     rows = []
-    for line in klines:
-        parts = line.split(",")
-        if len(parts) >= 7:
-            rows.append({
-                "date": parts[0],
-                "main_net": float(parts[1]) if parts[1] != "-" else 0,
-                "small_net": float(parts[2]) if parts[2] != "-" else 0,
-                "mid_net": float(parts[3]) if parts[3] != "-" else 0,
-                "large_net": float(parts[4]) if parts[4] != "-" else 0,
-                "super_net": float(parts[5]) if parts[5] != "-" else 0,
-            })
+    first = previous = None
+    for index, line in enumerate(klines):
+        parts = line.split(",") if isinstance(line, str) else []
+        if len(parts) != (6 if minute else 15):
+            raise _EastmoneyPayloadError("东财资金流记录列数与端点不符")
+        try:
+            stamp = datetime.strptime(parts[0], time_format)
+        except ValueError as exc:
+            raise _EastmoneyPayloadError("东财资金流时间格式异常") from exc
+        if stamp.strftime(time_format) != parts[0] or (previous is not None and stamp <= previous):
+            raise _EastmoneyPayloadError("东财资金流时间格式异常、重复或未升序")
+        first = first or stamp
+        if minute:
+            expected = 571 + index if index < 120 else 781 + index - 120
+            if index >= 240 or stamp.date() != first.date() or stamp.hour * 60 + stamp.minute != expected:
+                raise _EastmoneyPayloadError("东财分钟资金流跨日或交易时段不连续")
+        previous = stamp
+        try:
+            amounts = [Decimal(value) if value != "-" else None for value in parts[1:6]]
+            if any(value is not None and (not value.is_finite() or not math.isfinite(float(value)))
+                   for value in amounts):
+                raise InvalidOperation
+        except InvalidOperation as exc:
+            raise _EastmoneyPayloadError("东财资金流返回了无效金额") from exc
+        values = [None if value is None else int(value) if value == value.to_integral_value() else float(value)
+                  for value in amounts]
+        rows.append({
+            time_key: parts[0],
+            **dict(zip(("main_net", "small_net", "mid_net", "large_net", "super_net"), values)),
+        })
     return rows
 
 
 # =============================================================================
 # Layer 5: 新闻层
 # =============================================================================
+
+def _eastmoney_news_rows(payload: dict, container_key: str, rows_key: str) -> list:
+    if (payload.get("success") is False
+            or any(key in payload and str(payload[key]) != "0" for key in ("code", "rc"))):
+        raise RuntimeError(f"东财资讯返回业务错误 (code={payload.get('code')}, rc={payload.get('rc')})")
+    container = payload.get(container_key)
+    rows = container.get(rows_key) if isinstance(container, dict) else None
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise RuntimeError(f"东财资讯缺少有效 {container_key}.{rows_key} 列表")
+    return rows
+
 
 def eastmoney_stock_news(code: str, page_size: int = 20) -> list:
     """东财个股新闻（JSONP 接口）。"""
@@ -734,14 +910,10 @@ def eastmoney_stock_news(code: str, page_size: int = 20) -> list:
     }, separators=(',', ':'))
     params = {"cb": cb, "param": inner_params}
     headers = {"User-Agent": UA, "Referer": "https://so.eastmoney.com/"}
-    r = em_get(url, params=params, headers=headers, timeout=15)
-
-    text = r.text
-    json_str = text[text.index("(") + 1 : text.rindex(")")]
-    d = json.loads(json_str)
+    payload = _eastmoney_json(em_get(url, params=params, headers=headers, timeout=15), url, cb)
 
     rows = []
-    articles = d.get("result", {}).get("cmsArticleWebOld", []) or []
+    articles = _eastmoney_news_rows(payload, "result", "cmsArticleWebOld")
     for a in articles:
         rows.append({
             "title": re.sub(r'<[^>]+>', '', a.get("title", "")),
@@ -763,11 +935,10 @@ def eastmoney_global_news(page_size: int = 50) -> list:
         "req_trace": str(uuid.uuid4()),
     }
     headers = {"User-Agent": UA, "Referer": "https://kuaixun.eastmoney.com/"}
-    r = em_get(url, params=params, headers=headers, timeout=10)
-    d = r.json()
+    payload = _eastmoney_json(em_get(url, params=params, headers=headers, timeout=10), url)
 
     rows = []
-    for item in d.get("data", {}).get("fastNewsList", []):
+    for item in _eastmoney_news_rows(payload, "data", "fastNewsList"):
         rows.append({
             "title": item.get("title", ""),
             "summary": item.get("summary", "")[:200],
@@ -781,28 +952,29 @@ def eastmoney_global_news(page_size: int = 50) -> list:
 # =============================================================================
 
 def eastmoney_stock_info(code: str) -> dict:
-    """东财个股基本面信息。"""
-    market_code = 1 if code.startswith("6") else 0
+    """东财个股基本面信息，缺失字段用 None 并列在 missing_fields。"""
+    secid = _eastmoney_secid(code)
     url = "https://push2.eastmoney.com/api/qt/stock/get"
     params = {
         "fltt": "2", "invt": "2",
         "fields": "f57,f58,f84,f85,f127,f116,f117,f189,f43",
-        "secid": f"{market_code}.{code}",
+        "secid": secid,
     }
     headers = {"User-Agent": UA}
-    r = em_get(url, params=params, headers=headers, timeout=10)
-    d = r.json().get("data", {})
-    return {
-        "code": d.get("f57", ""),
-        "name": d.get("f58", ""),
-        "industry": d.get("f127", ""),
-        "total_shares": d.get("f84", 0),
-        "float_shares": d.get("f85", 0),
-        "mcap": d.get("f116", 0),
-        "float_mcap": d.get("f117", 0),
-        "list_date": str(d.get("f189", "")),
-        "price": d.get("f43", 0),
-    }
+    d = _eastmoney_data(url, params, headers, 10)
+    if d is None or d.get("f57") != secid.partition(".")[2]:
+        raise RuntimeError(f"东财 {url} 未返回 {secid} 对应的证券快照")
+    data = {"name": d.get("f58"), "industry": d.get("f127"),
+            "total_shares": d.get("f84"), "float_shares": d.get("f85"),
+            "mcap": d.get("f116"), "float_mcap": d.get("f117"),
+            "list_date": d.get("f189"), "price": d.get("f43")}
+    missing = [key for key, value in data.items()
+               if value is None or isinstance(value, str) and value.strip() in ("", "-", "--", "None", "null")]
+    for key in missing:
+        data[key] = None
+    if data["list_date"] is not None:
+        data["list_date"] = str(data["list_date"])
+    return {"code": d["f57"], **data, "missing_fields": missing}
 
 
 def sina_financial_report(code: str, report_type: str = "lrb", num: int = 8) -> list:
@@ -926,19 +1098,13 @@ def calc_peg(pe: float, cagr: float) -> float:
 
 def full_valuation(code: str) -> dict:
     """单票完整估值分析"""
-    prefix = "sh" if code.startswith(("6","9")) else ("bj" if code.startswith("8") else "sz")
-    url = f"https://qt.gtimg.cn/q={prefix}{code}"
-    req = urllib.request.Request(url)
-    req.add_header("User-Agent", "Mozilla/5.0")
-    resp = urllib.request.urlopen(req, timeout=10)
-    data = resp.read().decode("gbk")
-    vals = data.split('"')[1].split("~")
-    price = float(vals[3])
-    mcap = float(vals[44])
-    pe_ttm = float(vals[39]) if vals[39] else 0
-    pb = float(vals[46]) if vals[46] else 0
+    _, digits = _cn_security(code)
+    quote = tencent_quote([code]).get(digits)
+    if quote is None:
+        raise RuntimeError(f"腾讯未返回 {code} 的估值行情")
+    price = quote["price"]
 
-    df = ths_eps_forecast(code)
+    df = ths_eps_forecast(digits)
     eps_cur = eps_next = None
     analyst_count = 0
     if not df.empty and len(df.columns) >= 3:
@@ -961,11 +1127,11 @@ def full_valuation(code: str) -> dict:
     )
 
     return {
-        "name": vals[1],
+        "name": quote["name"],
         "price": price,
-        "mcap_yi": mcap,
-        "pe_ttm": pe_ttm,
-        "pb": pb,
+        "mcap_yi": quote["mcap_yi"],
+        "pe_ttm": quote["pe_ttm"],
+        "pb": quote["pb"],
         "eps_cur": eps_cur,
         "eps_next": eps_next,
         "pe_fwd": round(pe_fwd, 1) if eps_cur else None,
@@ -983,8 +1149,8 @@ def full_valuation(code: str) -> dict:
 def get_realtime_quote(stock_code: str) -> Dict[str, Any]:
     """获取实时行情数据"""
     try:
-        code = stock_code.replace("SH", "").replace("SZ", "").replace("BJ", "")
-        quotes = tencent_quote([code])
+        _, code = _cn_security(stock_code)
+        quotes = tencent_quote([stock_code])
         if code in quotes:
             return {
                 "status": "ok",
@@ -994,6 +1160,12 @@ def get_realtime_quote(stock_code: str) -> Dict[str, Any]:
         return {"status": "no_data", "data": {}, "source": "tencent"}
     except Exception as e:
         logger.error(f"获取实时行情失败: {e}")
+        if hasattr(e, "provenance"):
+            provenance = e.provenance()
+            if e.status == "cooldown":
+                provenance.setdefault("request_count", 0)
+            return {"status": e.status, "source": "tencent", "data": {}, "error": str(e),
+                    "reason": e.reason, "provenance": provenance}
         return {"status": "error", "data": {}, "error": str(e)}
 
 
@@ -1011,7 +1183,7 @@ def get_margin_data(stock_code: str) -> Dict[str, Any]:
         return {"status": "no_data", "data": [], "source": "eastmoney_datacenter"}
     except Exception as e:
         logger.error(f"获取融资融券数据失败: {e}")
-        return {"status": "error", "data": [], "error": str(e)}
+        return _eastmoney_error(e, [])
 
 
 def get_dragon_tiger_data(stock_code: str, trade_date: str = None) -> Dict[str, Any]:
@@ -1030,7 +1202,7 @@ def get_dragon_tiger_data(stock_code: str, trade_date: str = None) -> Dict[str, 
         return {"status": "no_data", "data": data, "source": "eastmoney_datacenter"}
     except Exception as e:
         logger.error(f"获取龙虎榜数据失败: {e}")
-        return {"status": "error", "data": {}, "error": str(e)}
+        return _eastmoney_error(e, {})
 
 
 def get_holder_data(stock_code: str) -> Dict[str, Any]:
@@ -1047,24 +1219,37 @@ def get_holder_data(stock_code: str) -> Dict[str, Any]:
         return {"status": "no_data", "data": [], "source": "eastmoney_datacenter"}
     except Exception as e:
         logger.error(f"获取股东户数数据失败: {e}")
-        return {"status": "error", "data": [], "error": str(e)}
+        return _eastmoney_error(e, [])
 
 
 def get_fund_flow(stock_code: str) -> Dict[str, Any]:
-    """获取资金流向数据"""
+    """获取逐日资金流。仅在收到身份已校验的序列时附上证券及数据时点。"""
     try:
-        code = stock_code.replace("SH", "").replace("SZ", "").replace("BJ", "")
-        data = stock_fund_flow_120d(code)
+        data = stock_fund_flow_120d(stock_code)
         if data:
+            market, code = _cn_security(stock_code)
             return {
                 "status": "ok",
                 "data": data,
                 "source": "eastmoney_push2",
+                "metadata": {
+                    "security_code": code,
+                    "market": market.upper(),
+                    "market_code": int(market == "sh"),
+                    "source": "eastmoney_push2his",
+                    "source_url": STOCK_FLOW_HISTORY_URL,
+                    "amount_unit": "CNY",
+                    "trade_date": data[-1]["date"],
+                    "as_of": data[-1]["date"],
+                    "as_of_precision": "date",
+                    "timezone": "Asia/Shanghai",
+                    "data_mode": "historical",
+                },
             }
         return {"status": "no_data", "data": [], "source": "eastmoney_push2"}
     except Exception as e:
         logger.error(f"获取资金流向数据失败: {e}")
-        return {"status": "error", "data": [], "error": str(e)}
+        return _eastmoney_error(e, [])
 
 
 def get_news(stock_code: str) -> Dict[str, Any]:
@@ -1081,7 +1266,7 @@ def get_news(stock_code: str) -> Dict[str, Any]:
         return {"status": "no_data", "data": [], "source": "eastmoney_search"}
     except Exception as e:
         logger.error(f"获取个股新闻失败: {e}")
-        return {"status": "error", "data": [], "error": str(e)}
+        return _eastmoney_error(e, [])
 
 
 def get_announcements(stock_code: str) -> Dict[str, Any]:
@@ -1132,7 +1317,7 @@ def get_dividend_data(stock_code: str) -> Dict[str, Any]:
         return {"status": "no_data", "data": [], "source": "eastmoney_datacenter"}
     except Exception as e:
         logger.error(f"获取分红送转数据失败: {e}")
-        return {"status": "error", "data": [], "error": str(e)}
+        return _eastmoney_error(e, [])
 
 
 def get_block_trade(stock_code: str) -> Dict[str, Any]:
@@ -1149,7 +1334,7 @@ def get_block_trade(stock_code: str) -> Dict[str, Any]:
         return {"status": "no_data", "data": [], "source": "eastmoney_datacenter"}
     except Exception as e:
         logger.error(f"获取大宗交易数据失败: {e}")
-        return {"status": "error", "data": [], "error": str(e)}
+        return _eastmoney_error(e, [])
 
 
 def get_industry_comparison(top_n: int = 20) -> Dict[str, Any]:
@@ -1165,24 +1350,18 @@ def get_industry_comparison(top_n: int = 20) -> Dict[str, Any]:
         return {"status": "no_data", "data": data, "source": "eastmoney_push2"}
     except Exception as e:
         logger.error(f"获取行业板块排名失败: {e}")
-        return {"status": "error", "data": {}, "error": str(e)}
+        return _eastmoney_error(e, {})
 
 
 def get_concept_blocks(stock_code: str) -> Dict[str, Any]:
     """获取概念板块归属"""
     try:
-        code = stock_code.replace("SH", "").replace("SZ", "").replace("BJ", "")
-        data = baidu_concept_blocks(code)
-        if data.get("concept"):
-            return {
-                "status": "ok",
-                "data": data,
-                "source": "baidu",
-            }
-        return {"status": "no_data", "data": data, "source": "baidu"}
+        data = eastmoney_concept_blocks(stock_code)
+        return {"status": "ok" if data["boards"] else "no_data", "data": data,
+                "source": "eastmoney"}
     except Exception as e:
         logger.error(f"获取概念板块归属失败: {e}")
-        return {"status": "error", "data": {}, "error": str(e)}
+        return _eastmoney_error(e, {})
 
 
 def get_lockup_expiry(stock_code: str, trade_date: str = None) -> Dict[str, Any]:
@@ -1201,4 +1380,4 @@ def get_lockup_expiry(stock_code: str, trade_date: str = None) -> Dict[str, Any]
         return {"status": "no_data", "data": data, "source": "eastmoney_datacenter"}
     except Exception as e:
         logger.error(f"获取限售解禁数据失败: {e}")
-        return {"status": "error", "data": {}, "error": str(e)}
+        return _eastmoney_error(e, {})

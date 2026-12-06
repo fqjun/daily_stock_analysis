@@ -147,6 +147,10 @@ def _get_nid(user_agent):
             return None
 
 
+def eastmoney_patch_active():
+    return _patch_sign.is_patched()
+
+
 def eastmoney_patch():
     if _patch_sign.is_patched():
         return

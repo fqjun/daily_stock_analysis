@@ -150,6 +150,22 @@ def is_market_open(market: str, check_date: date) -> bool:
         return True
 
 
+def get_market_sessions_through(market: str, end_date: date, count: int) -> Optional[Tuple[str, ...]]:
+    """Return a complete exchange session window ending on end_date, or None if unverified."""
+    exchange = MARKET_EXCHANGE.get(market)
+    if not _XCALS_AVAILABLE or not exchange:
+        return None
+    try:
+        calendar = xcals.get_calendar(exchange)
+        sessions = calendar.sessions_window(end_date, -count)
+        if len(sessions) == count:
+            return tuple(session.date().isoformat() for session in sessions)
+        return None
+    except (ValueError, IndexError) as exc:
+        logger.debug("交易日窗口无法核验: %s", exc)
+        return None
+
+
 def get_market_now(
     market: Optional[str], current_time: Optional[datetime] = None
 ) -> datetime:

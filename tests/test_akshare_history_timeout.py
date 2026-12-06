@@ -141,6 +141,7 @@ def test_akshare_call_with_timeout_reaps_timed_out_worker_process() -> None:
     ("method_name", "api_name", "call_name"),
     [
         ("_fetch_stock_data_sina", "stock_zh_a_daily", "ak.stock_zh_a_daily"),
+        ("_fetch_stock_data_sina", "stock_zh_a_hist_sina", "ak.stock_zh_a_hist_sina"),
         ("_fetch_stock_data_tx", "stock_zh_a_hist_tx", "ak.stock_zh_a_hist_tx"),
     ],
 )
