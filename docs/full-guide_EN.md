@@ -148,6 +148,7 @@ Go to your forked repo → `Settings` → `Secrets and variables` → `Actions` 
 | `MINIMAX_API_KEYS` | [MiniMax](https://platform.minimax.io/) Coding Plan Web Search (structured search results) | Optional |
 | `SEARXNG_BASE_URLS` | SearXNG self-hosted instances (quota-free fallback, enable format: json in settings.yml); when empty the app auto-discovers public instances | Optional |
 | `SEARXNG_PUBLIC_INSTANCES_ENABLED` | Auto-discover public SearXNG instances from `searx.space` when `SEARXNG_BASE_URLS` is empty (default `true`) | Optional |
+| `OFFICIAL_DISCLOSURE_INTEL` | Opt in to Shanghai and Shenzhen A-share issuer announcement metadata and PBOC RSS for personal noncommercial research. Displays titles, publication dates, and official links under the sources' terms. Issuer announcements use one page within the news window with up to three results. Disabled by default. | Optional |
 | `TUSHARE_TOKEN` | [Tushare Pro](https://tushare.pro/weborder/#/login?reg=834638) Token | Optional |
 | `TICKFLOW_API_KEY` | [TickFlow](https://tickflow.org) API key for CN market review index enhancement; market breadth also uses TickFlow when the plan supports universe queries | Optional |
 
@@ -883,6 +884,12 @@ Features:
 ---
 
 ## Data Source Configuration
+
+The fundamental capital flow block uses Eastmoney's historical stock flows and industry rankings by net flow. Stock figures include the latest session's main net inflow and the totals over the last 5 and 10 trading sessions, in CNY. The period behind the industry `bkzj` field `f174` is unverified. Source failures are reported and any available block is retained. For Eastmoney board membership, `boards` contains the full list and the category fields use Eastmoney's stock-level labels.
+
+The direct Eastmoney data center and news adapters distinguish valid empty results, invalid response schemas, HTTP errors, and explicit access restrictions. The standalone Tencent adapter reads float market capitalization at zero-based position 44 and total market capitalization at position 45, both in units of CNY 100 million.
+
+The full-market quote adapter reuses its first page and checks the task deadline before fetching each additional page. An explicit Eastmoney rejection stops controlled requests to the same supplier within that operation. Independent providers remain available for fallback.
 
 System defaults to AkShare (free), also supports other data sources:
 

@@ -434,7 +434,9 @@ class StockAnalysisPipeline:
             news_context = None
             news_result_count: Optional[int] = None
             self._emit_progress(46, f"{stock_name}：正在检索新闻与舆情")
-            if self.search_service is not None and self.search_service.is_available:
+            from data_provider.official_disclosures import issuer_enabled
+
+            if self.search_service is not None and (self.search_service.is_available or issuer_enabled(code)):
                 logger.info(f"{stock_name}({code}) 开始多维度情报搜索...")
 
                 # 使用多维度搜索（最多5次搜索）

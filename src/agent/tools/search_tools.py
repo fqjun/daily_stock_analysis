@@ -137,9 +137,11 @@ search_stock_news_tool = ToolDefinition(
 
 def _handle_search_comprehensive_intel(stock_code: str, stock_name: str) -> dict:
     """Multi-dimensional intelligence search."""
+    from data_provider.official_disclosures import issuer_enabled
+
     service = _get_search_service()
 
-    if not service.is_available:
+    if not service.is_available and not issuer_enabled(stock_code):
         return {"error": "No search engine available (no API keys configured)"}
 
     intel_results = service.search_comprehensive_intel(
@@ -172,10 +174,14 @@ def _handle_search_comprehensive_intel(stock_code: str, stock_name: str) -> dict
                         "title": r.title,
                         "snippet": r.snippet,
                         "source": r.source,
+                        "published_date": r.published_date,
+                        "url": r.url,
                     }
                     for r in response.results[:3]  # limit to 3 per dimension to save tokens
                 ],
             }
+        elif response and dim_name == "announcements":
+            dimensions[dim_name] = {"success": False, "provider": response.provider, "error": response.error_message}
 
     return {
         "report": report,
