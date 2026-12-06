@@ -170,8 +170,6 @@ def parse_dashboard_json(content: str) -> Optional[Dict[str, Any]]:
     if not content:
         return None
 
-    from json_repair import repair_json
-
     # Strategy 1: markdown code blocks
     json_blocks = re.findall(r"```(?:json)?\s*\n?(.*?)\n?```", content, re.DOTALL)
     if json_blocks:
@@ -179,31 +177,11 @@ def parse_dashboard_json(content: str) -> Optional[Dict[str, Any]]:
             parsed = _try_parse_json(block)
             if parsed is not None:
                 return parsed
-            parsed = _try_repair_json(block, repair_json)
-            if parsed is not None:
-                return parsed
 
     # Strategy 2: raw parse
     parsed = _try_parse_json(content)
     if parsed is not None:
         return parsed
-
-    # Strategy 3: json_repair on full content
-    parsed = _try_repair_json(content, repair_json)
-    if parsed is not None:
-        return parsed
-
-    # Strategy 4: brace-delimited
-    brace_start = content.find("{")
-    brace_end = content.rfind("}")
-    if brace_start >= 0 and brace_end > brace_start:
-        candidate = content[brace_start : brace_end + 1]
-        parsed = _try_parse_json(candidate)
-        if parsed is not None:
-            return parsed
-        parsed = _try_repair_json(candidate, repair_json)
-        if parsed is not None:
-            return parsed
 
     logger.warning("Failed to parse dashboard JSON from agent response")
     return None
