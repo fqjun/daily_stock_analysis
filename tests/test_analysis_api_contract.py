@@ -884,6 +884,52 @@ class AnalysisApiContractTestCase(unittest.TestCase):
         self.assertEqual(report.details.financial_report["report_date"], "2025-12-31")
         self.assertEqual(report.details.dividend_metrics["ttm_dividend_yield_pct"], 2.5)
 
+    def test_build_analysis_report_preserves_market_data_evidence_with_no_snapshot(self) -> None:
+        if _build_analysis_report is None:
+            self.skipTest("analysis endpoint helpers unavailable in this environment")
+
+        details = {"market_data_evidence": [{
+            "tool": "get_archived_security_snapshot", "status": "no_data",
+            "requested_cutoff": "2026-12-04T15:00:00+08:00", "reason": "after_cutoff",
+            "source_url": "https://example.invalid/private",
+        }]}
+        report = _build_analysis_report(
+            report_data={"meta": {"report_language": "zh"}, "details": details},
+            query_id="evidence", stock_code="600519.SH", stock_name="贵州茅台",
+        )
+
+        evidence, = report.details.market_data_evidence
+        self.assertEqual(evidence.requested_cutoff, "2026-12-04T15:00:00+08:00")
+        self.assertIsNone(evidence.data_time)
+        self.assertEqual(evidence.reason, "after_cutoff")
+        self.assertNotIn("source_url", evidence.model_dump())
+        self.assertNotIn("market_data_evidence", report.details.raw_result)
+
+    def test_completed_db_report_keeps_evidence_without_context_snapshot(self) -> None:
+        if get_analysis_status is None:
+            self.skipTest("analysis endpoint helpers unavailable in this environment")
+        record = SimpleNamespace(
+            id=31, code="600519.SH", name="贵州茅台", report_type="full",
+            raw_result={"dashboard": {"market_data_evidence": [{
+                "tool": "get_archived_security_snapshot", "status": "ok", "source": "tdx",
+                "data_time": "2026-12-04", "price_unit": "CNY", "mode": "historical",
+            }]}},
+            context_snapshot=None, sentiment_score=50, operation_advice="观望", trend_prediction="震荡",
+            analysis_summary="summary", created_at=None,
+        )
+        queue = MagicMock()
+        queue.get_task.return_value = None
+        db = MagicMock()
+        db.get_analysis_history.return_value = [record]
+        db.get_latest_fundamental_snapshot.return_value = None
+        with patch("api.v1.endpoints.analysis.get_task_queue", return_value=queue), +             patch("src.storage.DatabaseManager.get_instance", return_value=db):
+            result = get_analysis_status("evidence")
+
+        evidence, = result.result.report["details"]["market_data_evidence"]
+        self.assertEqual(evidence["source"], "tdx")
+        self.assertEqual(evidence["data_time"], "2026-12-04")
+        self.assertIsNone(result.result.report["details"]["context_snapshot"])
+
     def test_build_analysis_report_stringifies_strategy_price_fields(self) -> None:
         if _build_analysis_report is None:
             self.skipTest("analysis endpoint helpers unavailable in this environment")

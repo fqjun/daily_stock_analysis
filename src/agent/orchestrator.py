@@ -32,6 +32,7 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
+from src.agent.data_evidence import EVIDENCE_KEY, attach_market_data_evidence, merge_stage_evidence
 from src.agent.llm_adapter import LLMToolAdapter
 from src.agent.protocols import (
     AgentContext,
@@ -483,6 +484,10 @@ class AgentOrchestrator:
                 tc for tc in (result.meta.get("tool_calls_log") or [])
             )
             models_used.extend(result.meta.get("models_used", []))
+            if evidence := result.meta.get(EVIDENCE_KEY):
+                ctx.set_data(EVIDENCE_KEY, merge_stage_evidence(
+                    ctx.get_data(EVIDENCE_KEY, []), evidence, agent.agent_name,
+                ))
 
             elapsed_s = time.time() - t0
             if timeout_s and elapsed_s >= timeout_s:
@@ -811,7 +816,8 @@ class AgentOrchestrator:
         self._apply_risk_override(ctx)
         overridden = ctx.get_data("final_dashboard")
         if isinstance(overridden, dict):
-            return overridden
+            dashboard = overridden
+        attach_market_data_evidence(dashboard, ctx.get_data(EVIDENCE_KEY, []))
         return dashboard
 
     def _normalize_dashboard_payload(

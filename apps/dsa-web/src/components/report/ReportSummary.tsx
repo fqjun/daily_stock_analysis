@@ -6,6 +6,7 @@ import { ReportNews } from './ReportNews';
 import { ReportDetails } from './ReportDetails';
 import { ReportDiagnostics } from './ReportDiagnostics';
 import { AnalysisContextSummary } from './AnalysisContextSummary';
+import { MarketDataEvidencePanel } from './MarketDataEvidencePanel';
 import { getReportText, normalizeReportLanguage } from '../../utils/reportLanguage';
 
 interface ReportSummaryProps {
@@ -57,6 +58,8 @@ export const ReportSummary: React.FC<ReportSummaryProps> = ({
         overview={details?.analysisContextPackOverview}
         language={reportLanguage}
       />
+
+      <MarketDataEvidencePanel entries={details?.marketDataEvidence} language={reportLanguage} />
 
       {/* 策略点位区 */}
       <ReportStrategy strategy={strategy} language={reportLanguage} />

@@ -213,6 +213,28 @@ class AnalysisContextPackOverview(BaseModel):
     metadata: AnalysisContextPackOverviewMetadata = Field(default_factory=AnalysisContextPackOverviewMetadata)
 
 
+class MarketDataEvidence(BaseModel):
+    """Displayable provenance from one market-data tool result."""
+
+    tool: str
+    status: str
+    security: Optional[str] = None
+    source: Optional[str] = None
+    mode: Optional[str] = None
+    data_time: Optional[str] = None
+    observed_at: Optional[str] = None
+    requested_date: Optional[str] = None
+    requested_cutoff: Optional[str] = None
+    price_unit: Optional[str] = None
+    volume_unit: Optional[str] = None
+    amount_unit: Optional[str] = None
+    adjustment: Optional[str] = None
+    reason: Optional[str] = None
+    cache: Optional[str] = None
+    fallback_reason: Optional[str] = None
+    stages: Optional[List[str]] = None
+
+
 class ReportDetails(BaseModel):
     """报告详情区"""
     
@@ -222,6 +244,9 @@ class ReportDetails(BaseModel):
     analysis_context_pack_overview: Optional[AnalysisContextPackOverview] = Field(
         None,
         description="本次分析输入上下文包低敏摘要",
+    )
+    market_data_evidence: Optional[List[MarketDataEvidence]] = Field(
+        None, description="行情工具的来源、日期、单位及状态",
     )
     financial_report: Optional[Any] = Field(None, description="结构化财报摘要（来自 fundamental_context）")
     dividend_metrics: Optional[Any] = Field(None, description="结构化分红指标（含 TTM 口径）")

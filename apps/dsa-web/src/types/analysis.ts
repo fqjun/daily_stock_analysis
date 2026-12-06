@@ -146,12 +146,33 @@ export interface AnalysisContextPackOverview {
   metadata: AnalysisContextPackOverviewMetadata;
 }
 
+export interface MarketDataEvidence {
+  tool: string;
+  status: string;
+  security?: string | null;
+  source?: string | null;
+  mode?: string | null;
+  dataTime?: string | null;
+  observedAt?: string | null;
+  requestedDate?: string | null;
+  requestedCutoff?: string | null;
+  priceUnit?: string | null;
+  volumeUnit?: string | null;
+  amountUnit?: string | null;
+  adjustment?: string | null;
+  reason?: string | null;
+  cache?: string | null;
+  fallbackReason?: string | null;
+  stages?: string[] | null;
+}
+
 /** Details section */
 export interface ReportDetails {
   newsContent?: string;
   rawResult?: Record<string, unknown>;
   contextSnapshot?: Record<string, unknown>;
   analysisContextPackOverview?: AnalysisContextPackOverview | null;
+  marketDataEvidence?: MarketDataEvidence[] | null;
   financialReport?: Record<string, unknown>;
   dividendMetrics?: Record<string, unknown>;
   belongBoards?: RelatedBoard[];

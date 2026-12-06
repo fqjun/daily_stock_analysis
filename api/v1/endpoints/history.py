@@ -31,6 +31,7 @@ from api.v1.schemas.history import (
     RunDiagnosticSummaryResponse,
 )
 from api.v1.schemas.common import ErrorResponse
+from src.agent.data_evidence import public_market_data_evidence
 from src.storage import DatabaseManager
 from src.report_language import (
     get_sentiment_label,
@@ -318,6 +319,7 @@ def get_history_detail(
             raw_result=result.get("raw_result"),
             context_snapshot=api_context_snapshot,
             analysis_context_pack_overview=analysis_context_pack_overview,
+            market_data_evidence=public_market_data_evidence(raw_result) or None,
             financial_report=extracted_fundamental.get("financial_report"),
             dividend_metrics=extracted_fundamental.get("dividend_metrics"),
             belong_boards=extracted_boards.get("belong_boards"),

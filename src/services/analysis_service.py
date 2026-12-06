@@ -14,6 +14,7 @@ import logging
 import uuid
 from typing import Optional, Dict, Any, Callable, List
 
+from src.agent.data_evidence import EVIDENCE_KEY, public_market_data_evidence
 from src.repositories.analysis_repo import AnalysisRepository
 from src.report_language import (
     get_sentiment_label,
@@ -214,6 +215,8 @@ class AnalysisService:
                 "risk_warning": result.risk_warning,
             }
         }
+        if evidence := public_market_data_evidence(getattr(result, "dashboard", None)):
+            report["details"][EVIDENCE_KEY] = evidence
         
         return {
             "query_id": query_id,

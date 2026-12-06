@@ -52,6 +52,7 @@ from api.v1.schemas.history import (
     ReportDetails,
 )
 from data_provider.base import canonical_stock_code, normalize_stock_code
+from src.agent.data_evidence import EVIDENCE_KEY, public_market_data_evidence
 from src.config import Config
 from src.core.market_review_lock import (
     MarketReviewExecutionLock as _MarketReviewExecutionLock,
@@ -932,13 +933,16 @@ def get_analysis_status(task_id: str) -> TaskStatus:
                 fallback_fundamental_payload=fallback_fundamental,
             )
             has_board_details = bool(extracted_boards.get("belong_boards")) or extracted_boards.get("sector_rankings") is not None
+            market_data_evidence = public_market_data_evidence(raw_result)
             details = None
-            if any(extracted_fundamental.values()) or has_board_details or context_snapshot is not None or analysis_context_pack_overview is not None:
+            if (market_data_evidence or any(extracted_fundamental.values()) or has_board_details
+                    or context_snapshot is not None or analysis_context_pack_overview is not None):
                 details = ReportDetails(
                     news_content=getattr(record, "news_content", None),
                     raw_result=raw_result,
                     context_snapshot=api_context_snapshot,
                     analysis_context_pack_overview=analysis_context_pack_overview,
+                    market_data_evidence=market_data_evidence or None,
                     financial_report=extracted_fundamental.get("financial_report"),
                     dividend_metrics=extracted_fundamental.get("dividend_metrics"),
                     belong_boards=extracted_boards.get("belong_boards"),
@@ -1085,7 +1089,8 @@ def _build_analysis_report(
     meta_data = report_data.get("meta", {})
     summary_data = report_data.get("summary", {})
     strategy_data = report_data.get("strategy", {})
-    details_data = report_data.get("details", {})
+    details_data = report_data.get("details") or {}
+    market_data_evidence = public_market_data_evidence(details_data)
     report_language = normalize_report_language(
         meta_data.get("report_language")
         or (context_snapshot or {}).get("report_language")
@@ -1148,9 +1153,10 @@ def _build_analysis_report(
     if details_data or any(extracted_fundamental.values()) or has_board_details or context_snapshot is not None or analysis_context_pack_overview is not None:
         details = ReportDetails(
             news_content=details_data.get("news_summary") or details_data.get("news_content"),
-            raw_result=details_data,
+            raw_result={key: value for key, value in details_data.items() if key != EVIDENCE_KEY},
             context_snapshot=api_context_snapshot,
             analysis_context_pack_overview=analysis_context_pack_overview,
+            market_data_evidence=market_data_evidence or None,
             financial_report=extracted_fundamental.get("financial_report"),
             dividend_metrics=extracted_fundamental.get("dividend_metrics"),
             belong_boards=extracted_boards.get("belong_boards"),

@@ -24,6 +24,7 @@ from typing import List, Dict, Any, Optional, Tuple, TYPE_CHECKING
 from enum import Enum
 
 from src.config import Config, get_config
+from src.agent.data_evidence import append_market_data_evidence
 from src.enums import ReportType
 from src.notification_routing import (
     get_notification_route_config,
@@ -1026,7 +1027,7 @@ class NotificationService(
                 },
             )
             if out:
-                return out
+                return out if self._report_summary_only else append_market_data_evidence(out, results, report_language)
 
         if report_date is None:
             report_date = datetime.now().strftime('%Y-%m-%d')
@@ -1304,7 +1305,8 @@ class NotificationService(
         if models:
             report_lines.append(f"*{labels['analysis_model_label']}：{', '.join(models)}*")
         
-        return "\n".join(report_lines)
+        out = "\n".join(report_lines)
+        return out if self._report_summary_only else append_market_data_evidence(out, sorted_results, report_language)
     
     def generate_wechat_dashboard(self, results: List[AnalysisResult]) -> str:
         """
