@@ -95,6 +95,17 @@ def _pack() -> AnalysisContextPack:
             ),
         },
         data_quality=DataQuality(
+            overall_score=76,
+            level="usable",
+            block_scores={
+                "quote": 65,
+                "daily_bars": 100,
+                "technical": 75,
+                "news": 35,
+                "fundamentals": 100,
+                "chip": 100,
+            },
+            limitations=["quote: fallback", "technical: partial"],
             warnings=["intraday_realtime_overlay", "intraday_realtime_overlay"]
         ),
         metadata={
@@ -129,6 +140,7 @@ def test_renderer_outputs_only_public_schema_fields() -> None:
         "subject",
         "blocks",
         "counts",
+        "data_quality",
         "warnings",
         "metadata",
     }
@@ -141,6 +153,25 @@ def test_renderer_outputs_only_public_schema_fields() -> None:
         "source",
         "warnings",
         "missing_reasons",
+    }
+    assert set(overview["data_quality"]) == {
+        "overall_score",
+        "level",
+        "block_scores",
+        "limitations",
+    }
+    assert overview["data_quality"] == {
+        "overall_score": 76,
+        "level": "usable",
+        "block_scores": {
+            "quote": 65,
+            "daily_bars": 100,
+            "technical": 75,
+            "news": 35,
+            "fundamentals": 100,
+            "chip": 100,
+        },
+        "limitations": ["quote: fallback", "technical: partial"],
     }
 
 
@@ -175,6 +206,7 @@ def test_counts_are_by_block_status_and_missing_reasons_are_deduped() -> None:
         "stale": 0,
         "estimated": 0,
         "partial": 1,
+        "fetch_failed": 0,
     }
     news_block = next(block for block in overview["blocks"] if block["key"] == "news")
     assert news_block["missing_reasons"] == [
@@ -212,8 +244,19 @@ def test_extract_and_sanitize_handle_json_snapshot_strings() -> None:
     overview = render_analysis_context_pack_overview(_pack(), report_language="zh")
     snapshot = json.dumps(
         {
-            "enhanced_context": {"code": "600519"},
+            "enhanced_context": {
+                "code": "600519",
+                "daily_market_context_summary": "仅供Prompt，历史复盘摘要",
+                "portfolio_context": {
+                    "quantity": 100,
+                    "avg_cost": 1800,
+                },
+                "daily_market_context": {"summary": "大盘偏弱，谨慎"},
+            },
+            "portfolio_context": {"total_cost": 180000},
+            "daily_market_context_summary": "根快照大盘摘要（应清理）",
             "analysis_context_pack_overview": overview,
+            "market_phase_summary": {"phase": "intraday", "market": "cn"},
         },
         ensure_ascii=False,
     )
@@ -223,7 +266,12 @@ def test_extract_and_sanitize_handle_json_snapshot_strings() -> None:
 
     assert extracted is not None
     assert extracted["subject"]["code"] == "600519"
-    assert sanitized == {"enhanced_context": {"code": "600519"}}
+    assert sanitized == {
+        "enhanced_context": {
+            "code": "600519",
+            "daily_market_context": {"summary": "大盘偏弱，谨慎"},
+        }
+    }
 
 
 def test_extract_reprojects_persisted_overview_to_public_schema() -> None:
@@ -270,6 +318,24 @@ def test_extract_reprojects_persisted_overview_to_public_schema() -> None:
                 "stale": 999,
                 "estimated": 999,
                 "partial": 999,
+                "fetch_failed": 999,
+            },
+            "data_quality": {
+                "overall_score": 76,
+                "level": "usable",
+                "block_scores": {
+                    "quote": 65,
+                    "news": 35,
+                    "api_key": 99,
+                    "technical": 999,
+                },
+                "limitations": [
+                    "quote: fallback",
+                    "token=secret should not pass",
+                    "technical: partial",
+                    "technical: partial",
+                ],
+                "warnings": ["not-public"],
             },
             "warnings": ["top_warning", "top_warning"],
             "metadata": {
@@ -292,6 +358,17 @@ def test_extract_reprojects_persisted_overview_to_public_schema() -> None:
         "stale": 0,
         "estimated": 0,
         "partial": 0,
+        "fetch_failed": 0,
+    }
+    assert extracted["data_quality"] == {
+        "overall_score": 76,
+        "level": "usable",
+        "block_scores": {"quote": 65, "news": 35},
+        "limitations": [
+            "quote: fallback",
+            "[REDACTED]",
+            "technical: partial",
+        ],
     }
     assert extracted["blocks"][1]["missing_reasons"] == [
         "news_context_missing",
@@ -305,6 +382,32 @@ def test_extract_reprojects_persisted_overview_to_public_schema() -> None:
     assert "webhook_url" not in rendered
     assert "hooks.example.test" not in rendered
     assert "secret-key" not in rendered
+
+
+def test_extract_accepts_legacy_overview_without_data_quality() -> None:
+    extracted = extract_analysis_context_pack_overview(
+        {
+            "analysis_context_pack_overview": {
+                "pack_version": "1.0",
+                "subject": {"code": "600519"},
+                "blocks": [
+                    {
+                        "key": "quote",
+                        "label": "行情",
+                        "status": "available",
+                        "source": "mock",
+                        "warnings": [],
+                        "missing_reasons": [],
+                    }
+                ],
+                "metadata": {},
+            }
+        }
+    )
+
+    assert extracted is not None
+    assert "data_quality" not in extracted
+    assert extracted["counts"]["fetch_failed"] == 0
 
 
 def test_extract_returns_none_for_malformed_persisted_overview() -> None:
@@ -324,3 +427,36 @@ def test_extract_returns_none_for_malformed_persisted_overview() -> None:
             }
         }
     ) is None
+
+
+def test_public_timestamps_survive_persistence_without_exposing_raw_metadata() -> None:
+    pack = _pack()
+    block = pack.blocks["quote"]
+    block.timestamp = "2026-04-10T08:30:00Z"
+    block.metadata.update({
+        "provider_timestamp": "2026-04-09T16:00:00+08:00",
+        "fetched_at": "2026-04-10T08:30:00Z",
+        "api_key": "do-not-expose",
+    })
+    overview = render_analysis_context_pack_overview(pack)
+    restored = extract_analysis_context_pack_overview({"analysis_context_pack_overview": overview})
+    assert restored == overview
+    from api.v1.schemas.history import AnalysisContextPackOverview
+    restored = AnalysisContextPackOverview.model_validate(restored).model_dump(exclude_none=True)
+    quote = next(item for item in restored["blocks"] if item["key"] == "quote")
+    assert quote["timestamp"] == "2026-04-10T08:30:00Z"
+    assert quote["provider_timestamp"] == "2026-04-09T16:00:00+08:00"
+    assert quote["fetched_at"] == "2026-04-10T08:30:00Z"
+    assert "do-not-expose" not in json.dumps(restored)
+
+
+def test_public_timestamps_reject_invalid_values_and_do_not_infer_item_times() -> None:
+    pack = _pack()
+    pack.blocks["quote"].items["price"].timestamp = "2026-04-10T08:30:00Z"
+    overview = render_analysis_context_pack_overview(pack)
+    quote = next(item for item in overview["blocks"] if item["key"] == "quote")
+    assert "timestamp" not in quote
+    quote.update({"timestamp": "2026-04-10", "provider_timestamp": "TOKEN=secret", "fetched_at": 123})
+    restored = extract_analysis_context_pack_overview({"analysis_context_pack_overview": overview})
+    quote = next(item for item in restored["blocks"] if item["key"] == "quote")
+    assert not {"timestamp", "provider_timestamp", "fetched_at"}.intersection(quote)

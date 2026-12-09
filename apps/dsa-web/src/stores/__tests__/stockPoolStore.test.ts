@@ -1,15 +1,28 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { analysisApi, DuplicateTaskError } from '../../api/analysis';
+import { localizeParsedApiError } from '../../api/error';
 import { historyApi } from '../../api/history';
-import type { TaskInfo, TaskListResponse } from '../../types/analysis';
+import type {
+  AnalysisReport,
+  HistoryListResponse,
+  StockBarResponse,
+  TaskInfo,
+  TaskListResponse,
+} from '../../types/analysis';
 import { getRecentStartDate, getTodayInShanghai } from '../../utils/format';
-import { useStockPoolStore } from '../stockPoolStore';
+import { UI_LANGUAGE_STORAGE_KEY } from '../../utils/uiLanguage';
+import {
+  localizeStockPoolDuplicateError,
+  localizeStockPoolInputError,
+  useStockPoolStore,
+} from '../stockPoolStore';
 
 vi.mock('../../api/history', () => ({
   historyApi: {
     getList: vi.fn(),
     getDetail: vi.fn(),
     deleteRecords: vi.fn(),
+    getStockBarList: vi.fn(),
   },
 }));
 
@@ -32,6 +45,16 @@ const historyItem = {
   sentimentScore: 82,
   operationAdvice: '买入',
   createdAt: '2026-03-18T08:00:00Z',
+};
+
+const stockBarItem = {
+  id: 1,
+  stockCode: '600519',
+  stockName: '贵州茅台',
+  sentimentScore: 82,
+  operationAdvice: '买入',
+  analysisCount: 1,
+  lastAnalysisTime: '2026-03-18T08:00:00Z',
 };
 
 const historyReport = {
@@ -261,7 +284,15 @@ describe('stockPoolStore', () => {
     });
   });
 
-  it('closes and resets same-stock trend state when selecting a market-review report', async () => {
+  it('loads market-review trend history when selecting a market-review report', async () => {
+    const marketItem = {
+      ...historyItem,
+      id: 10,
+      queryId: 'market-review-q-10',
+      stockCode: 'MARKET',
+      stockName: '大盘复盘',
+      reportType: 'market_review' as const,
+    };
     useStockPoolStore.setState({
       selectedReport: historyReport,
       isHistoryTrendOpen: true,
@@ -272,10 +303,10 @@ describe('stockPoolStore', () => {
     });
 
     vi.mocked(historyApi.getList).mockResolvedValue({
-      total: 0,
+      total: 1,
       page: 1,
       limit: 20,
-      items: [],
+      items: [marketItem],
     });
     vi.mocked(historyApi.getDetail).mockResolvedValue(marketReviewHistoryReport);
 
@@ -283,14 +314,130 @@ describe('stockPoolStore', () => {
 
     const state = useStockPoolStore.getState();
     expect(state.selectedReport?.meta.reportType).toBe('market_review');
-    expect(state.isHistoryTrendOpen).toBe(false);
-    expect(state.stockHistoryItems).toEqual([]);
-    expect(state.stockHistoryTotal).toBe(0);
+    expect(state.isHistoryTrendOpen).toBe(true);
+    expect(state.stockHistoryItems).toEqual([marketItem]);
+    expect(state.stockHistoryTotal).toBe(1);
     expect(state.stockHistoryPage).toBe(1);
     expect(state.stockHistoryHasMore).toBe(false);
     expect(state.isLoadingStockHistory).toBe(false);
     expect(state.isLoadingMoreStockHistory).toBe(false);
-    expect(historyApi.getList).not.toHaveBeenCalled();
+    expect(historyApi.getList).toHaveBeenCalledWith({
+      stockCode: 'MARKET',
+      reportType: 'market_review',
+      page: 1,
+      limit: 20,
+    });
+  });
+
+  it('loads market review history through the dedicated MARKET filter', async () => {
+    const marketItem = {
+      ...historyItem,
+      id: 10,
+      queryId: 'market-review-q-10',
+      stockCode: 'MARKET',
+      stockName: '大盘复盘',
+      reportType: 'market_review' as const,
+      operationAdvice: '查看复盘',
+      sentimentScore: 50,
+    };
+    vi.mocked(historyApi.getList).mockResolvedValue({
+      total: 1,
+      page: 1,
+      limit: 10,
+      items: [marketItem],
+    });
+
+    await useStockPoolStore.getState().loadMarketReviewHistory();
+
+    const state = useStockPoolStore.getState();
+    expect(state.marketReviewHistoryItems).toEqual([marketItem]);
+    expect(state.marketReviewHistoryHasMore).toBe(false);
+    expect(historyApi.getList).toHaveBeenCalledWith({
+      stockCode: 'MARKET',
+      reportType: 'market_review',
+      page: 1,
+      limit: 10,
+    });
+  });
+
+  it('deduplicates market review history after silent refresh shifts pagination', async () => {
+    const createMarketReviewItem = (id: number) => ({
+      ...historyItem,
+      id,
+      queryId: `market-review-q-${id}`,
+      stockCode: 'MARKET',
+      stockName: '大盘复盘',
+      reportType: 'market_review' as const,
+    });
+    const loadedItems = Array.from({ length: 20 }, (_, index) => createMarketReviewItem(index + 1));
+    const newlyCompletedItem = createMarketReviewItem(21);
+
+    useStockPoolStore.setState({
+      marketReviewHistoryItems: loadedItems,
+      marketReviewHistoryPage: 2,
+      marketReviewHistoryHasMore: true,
+    });
+    vi.mocked(historyApi.getList)
+      .mockResolvedValueOnce({
+        total: 21,
+        page: 1,
+        limit: 10,
+        items: [newlyCompletedItem, ...loadedItems.slice(0, 9)],
+      })
+      .mockResolvedValueOnce({
+        total: 21,
+        page: 3,
+        limit: 10,
+        items: [loadedItems[19]],
+      });
+
+    await useStockPoolStore.getState().refreshMarketReviewHistory(true);
+    await useStockPoolStore.getState().loadMoreMarketReviewHistory();
+
+    const state = useStockPoolStore.getState();
+    expect(state.marketReviewHistoryItems.map((item) => item.id)).toEqual([
+      21,
+      ...Array.from({ length: 20 }, (_, index) => index + 1),
+    ]);
+    expect(state.marketReviewHistoryHasMore).toBe(false);
+    expect(historyApi.getList).toHaveBeenLastCalledWith({
+      stockCode: 'MARKET',
+      reportType: 'market_review',
+      page: 3,
+      limit: 10,
+    });
+  });
+
+  it('deletes the selected market review history record and clears the open market report', async () => {
+    const marketItem = {
+      ...historyItem,
+      id: 10,
+      queryId: 'market-review-q-10',
+      stockCode: 'MARKET',
+      stockName: '大盘复盘',
+      reportType: 'market_review' as const,
+    };
+    useStockPoolStore.setState({
+      marketReviewHistoryItems: [marketItem],
+      selectedMarketReviewHistoryIds: [10],
+      selectedReport: marketReviewHistoryReport,
+    });
+
+    vi.mocked(historyApi.deleteRecords).mockResolvedValue({ deleted: 1 });
+    vi.mocked(historyApi.getList).mockResolvedValue({
+      total: 0,
+      page: 1,
+      limit: 10,
+      items: [],
+    });
+
+    await useStockPoolStore.getState().deleteSelectedMarketReviewHistory();
+
+    const state = useStockPoolStore.getState();
+    expect(historyApi.deleteRecords).toHaveBeenCalledWith([10]);
+    expect(state.marketReviewHistoryItems).toEqual([]);
+    expect(state.selectedMarketReviewHistoryIds).toEqual([]);
+    expect(state.selectedReport).toBeNull();
   });
 
   it('deletes selected history and clears the selected report when nothing remains', async () => {
@@ -385,6 +532,33 @@ describe('stockPoolStore', () => {
     expect(analysisApi.analyzeAsync).not.toHaveBeenCalled();
   });
 
+  it('accepts typed ASX suffix codes and normalizes them to upper case', async () => {
+    vi.mocked(analysisApi.analyzeAsync).mockResolvedValue({
+      taskId: 'task-au-1',
+      stockCode: 'A2M.AX',
+      status: 'pending',
+      message: 'accepted',
+    } as never);
+
+    useStockPoolStore.getState().setQuery('a2m.ax');
+    await useStockPoolStore.getState().submitAnalysis();
+
+    const state = useStockPoolStore.getState();
+    expect(state.inputError).toBeUndefined();
+    expect(analysisApi.analyzeAsync).toHaveBeenCalledWith(expect.objectContaining({
+      stockCode: 'A2M.AX',
+    }));
+  });
+
+  it('rejects malformed ASX-like input before calling the API', async () => {
+    useStockPoolStore.getState().setQuery('TOOLONG7.AX');
+
+    await useStockPoolStore.getState().submitAnalysis();
+
+    expect(useStockPoolStore.getState().inputError).toBe('请输入有效的股票代码或股票名称');
+    expect(analysisApi.analyzeAsync).not.toHaveBeenCalled();
+  });
+
   it('accepts HK suffix codes from autocomplete without local validation errors', async () => {
     vi.mocked(analysisApi.analyzeAsync).mockResolvedValue({
       taskId: 'task-hk-1',
@@ -413,6 +587,62 @@ describe('stockPoolStore', () => {
     }));
   });
 
+  it('accepts a registered SH index canonical from autocomplete without local validation errors', async () => {
+    vi.mocked(analysisApi.analyzeAsync).mockResolvedValue({
+      taskId: 'task-index-1',
+      stockCode: 'sh000016',
+      status: 'pending',
+      message: 'accepted',
+    } as never);
+
+    await useStockPoolStore.getState().submitAnalysis({
+      stockCode: 'sh000016',
+      stockName: '上证50',
+      originalQuery: 'sh000016',
+      selectionSource: 'autocomplete',
+    });
+
+    const state = useStockPoolStore.getState();
+    expect(state.inputError).toBeUndefined();
+    expect(state.isAnalyzing).toBe(false);
+    expect(analysisApi.analyzeAsync).toHaveBeenCalledWith(expect.objectContaining({
+      stockCode: 'SH000016',
+      reportType: 'detailed',
+      stockName: '上证50',
+      originalQuery: 'sh000016',
+      selectionSource: 'autocomplete',
+      notify: true,
+    }));
+  });
+
+  it('accepts a registered CSI index canonical from autocomplete', async () => {
+    vi.mocked(analysisApi.analyzeAsync).mockResolvedValue({
+      taskId: 'task-csi-1',
+      stockCode: 'csi930955',
+      status: 'pending',
+      message: 'accepted',
+    } as never);
+
+    await useStockPoolStore.getState().submitAnalysis({
+      stockCode: 'csi930955',
+      stockName: '红利低波100',
+      originalQuery: 'csi930955',
+      selectionSource: 'autocomplete',
+    });
+
+    const state = useStockPoolStore.getState();
+    expect(state.inputError).toBeUndefined();
+    expect(state.isAnalyzing).toBe(false);
+    expect(analysisApi.analyzeAsync).toHaveBeenCalledWith(expect.objectContaining({
+      stockCode: 'CSI930955',
+      reportType: 'detailed',
+      stockName: '红利低波100',
+      originalQuery: 'csi930955',
+      selectionSource: 'autocomplete',
+      notify: true,
+    }));
+  });
+
   it('merges newly discovered history items during silent refresh', async () => {
     useStockPoolStore.setState({
       historyItems: [historyItem],
@@ -435,6 +665,425 @@ describe('stockPoolStore', () => {
     const state = useStockPoolStore.getState();
     expect(state.historyItems.map((item) => item.id)).toEqual([2, 1]);
     expect(state.currentPage).toBe(1);
+  });
+
+  it('selects the newest report for the completed task stock during silent refresh', async () => {
+    const latestItem = {
+      ...historyItem,
+      id: 2,
+      queryId: 'q-2',
+      createdAt: '2026-03-18T09:00:00Z',
+    };
+    const latestReport = {
+      ...historyReport,
+      meta: {
+        ...historyReport.meta,
+        id: 2,
+        queryId: 'q-2',
+        createdAt: '2026-03-18T09:00:00Z',
+      },
+    };
+
+    useStockPoolStore.setState({
+      historyItems: [historyItem],
+      selectedReport: historyReport,
+    });
+    vi.mocked(historyApi.getList).mockResolvedValue({
+      total: 2,
+      page: 1,
+      limit: 20,
+      items: [latestItem, historyItem],
+    });
+    vi.mocked(historyApi.getDetail).mockResolvedValue(latestReport);
+
+    await useStockPoolStore.getState().refreshHistoryForCompletedTask(createTask({
+      status: 'completed',
+      progress: 100,
+    }));
+
+    const state = useStockPoolStore.getState();
+    expect(historyApi.getDetail).toHaveBeenCalledWith(2);
+    expect(state.historyItems.map((item) => item.id)).toEqual([2, 1]);
+    expect(state.selectedReport?.meta.id).toBe(2);
+  });
+
+  it('selects the completed-task report after an overlapping refresh supersedes the original request', async () => {
+    const latestItem = {
+      ...historyItem,
+      id: 2,
+      queryId: 'q-2',
+      createdAt: '2026-03-18T09:00:00Z',
+    };
+    const latestReport = {
+      ...historyReport,
+      meta: {
+        ...historyReport.meta,
+        id: 2,
+        queryId: 'q-2',
+        createdAt: '2026-03-18T09:00:00Z',
+      },
+    };
+    const completedRefresh = createDeferred<HistoryListResponse>();
+    const overlappingRefresh = createDeferred<HistoryListResponse>();
+
+    useStockPoolStore.setState({
+      historyItems: [historyItem],
+      selectedReport: historyReport,
+    });
+    vi.mocked(historyApi.getList)
+      .mockReturnValueOnce(completedRefresh.promise)
+      .mockReturnValueOnce(overlappingRefresh.promise);
+    vi.mocked(historyApi.getDetail).mockResolvedValue(latestReport);
+
+    const completedRefreshPromise = useStockPoolStore.getState().refreshHistoryForCompletedTask(createTask({
+      status: 'completed',
+      progress: 100,
+    }));
+    const overlappingRefreshPromise = useStockPoolStore.getState().refreshHistory(true);
+
+    overlappingRefresh.resolve({
+      total: 2,
+      page: 1,
+      limit: 20,
+      items: [latestItem, historyItem],
+    });
+    await overlappingRefreshPromise;
+
+    completedRefresh.resolve({
+      total: 2,
+      page: 1,
+      limit: 20,
+      items: [latestItem, historyItem],
+    });
+    await completedRefreshPromise;
+
+    const state = useStockPoolStore.getState();
+    expect(historyApi.getDetail).toHaveBeenCalledTimes(1);
+    expect(historyApi.getDetail).toHaveBeenCalledWith(2);
+    expect(state.historyItems.map((item) => item.id)).toEqual([2, 1]);
+    expect(state.selectedReport?.meta.id).toBe(2);
+  });
+
+  it('selects the newest completed-task report when stock codes use equivalent aliases', async () => {
+    const olderTencentItem = {
+      ...historyItem,
+      id: 10,
+      queryId: 'q-10',
+      stockCode: 'HK00700',
+      stockName: '腾讯控股',
+    };
+    const olderTencentReport = {
+      ...historyReport,
+      meta: {
+        ...historyReport.meta,
+        id: 10,
+        queryId: 'q-10',
+        stockCode: 'HK00700',
+        stockName: '腾讯控股',
+      },
+    };
+    const latestTencentItem = {
+      ...olderTencentItem,
+      id: 11,
+      queryId: 'q-11',
+      stockCode: '00700.HK',
+      createdAt: '2026-03-18T09:00:00Z',
+    };
+    const latestTencentReport = {
+      ...olderTencentReport,
+      meta: {
+        ...olderTencentReport.meta,
+        id: 11,
+        queryId: 'q-11',
+        stockCode: '00700.HK',
+        createdAt: '2026-03-18T09:00:00Z',
+      },
+    };
+
+    useStockPoolStore.setState({
+      historyItems: [olderTencentItem],
+      selectedReport: olderTencentReport,
+    });
+    vi.mocked(historyApi.getList).mockResolvedValue({
+      total: 2,
+      page: 1,
+      limit: 20,
+      items: [latestTencentItem, olderTencentItem],
+    });
+    vi.mocked(historyApi.getDetail).mockResolvedValue(latestTencentReport);
+
+    await useStockPoolStore.getState().refreshHistoryForCompletedTask(createTask({
+      stockCode: '00700.HK',
+      stockName: '腾讯控股',
+      status: 'completed',
+      progress: 100,
+    }));
+
+    const state = useStockPoolStore.getState();
+    expect(historyApi.getDetail).toHaveBeenCalledWith(11);
+    expect(state.historyItems.map((item) => item.id)).toEqual([11, 10]);
+    expect(state.selectedReport?.meta.id).toBe(11);
+  });
+
+  it('auto-selects the same-code index report, not the bare stock report, on index task completion', async () => {
+    const indexItem = {
+      ...historyItem,
+      id: 20,
+      queryId: 'q-20',
+      stockCode: 'sh000016',
+      stockName: '上证50',
+      assetType: 'index' as const,
+    };
+    const stockItem = {
+      ...historyItem,
+      id: 21,
+      queryId: 'q-21',
+      stockCode: '000016',
+      stockName: '深康佳A',
+      assetType: 'stock' as const,
+    };
+    const indexReport = {
+      ...historyReport,
+      meta: {
+        ...historyReport.meta,
+        id: 20,
+        queryId: 'q-20',
+        stockCode: 'sh000016',
+        stockName: '上证50',
+        assetType: 'index' as const,
+      },
+    };
+
+    useStockPoolStore.setState({
+      historyItems: [],
+      selectedReport: null,
+    });
+    vi.mocked(historyApi.getList).mockResolvedValue({
+      total: 2,
+      page: 1,
+      limit: 20,
+      items: [indexItem, stockItem],
+    });
+    vi.mocked(historyApi.getDetail).mockResolvedValue(indexReport);
+
+    // The completed index task carries its parser asset type; the bare
+    // same-code stock row must not capture the selection.
+    await useStockPoolStore.getState().refreshHistoryForCompletedTask(createTask({
+      stockCode: 'sh000016',
+      status: 'completed',
+      progress: 100,
+      assetType: 'index',
+    }));
+
+    const state = useStockPoolStore.getState();
+    expect(historyApi.getDetail).toHaveBeenCalledWith(20);
+    expect(historyApi.getDetail).not.toHaveBeenCalledWith(21);
+    expect(state.selectedReport?.meta.stockCode).toBe('sh000016');
+    expect(state.selectedReport?.meta.assetType).toBe('index');
+  });
+
+  it('carries report.meta.assetType into the history-trend item derived from the selected report (PR #2312)', async () => {
+    const indexReport = {
+      ...historyReport,
+      meta: {
+        ...historyReport.meta,
+        id: 30,
+        queryId: 'q-30',
+        stockCode: 'sh000016',
+        stockName: '上证50',
+        assetType: 'index' as const,
+      },
+    };
+    useStockPoolStore.setState({ selectedReport: indexReport });
+    vi.mocked(historyApi.getList).mockResolvedValue({
+      total: 1,
+      page: 1,
+      limit: 20,
+      items: [historyItem],
+    });
+
+    await useStockPoolStore.getState().openHistoryTrend();
+
+    const state = useStockPoolStore.getState();
+    expect(state.stockHistoryItems).toHaveLength(2);
+    const derived = state.stockHistoryItems.find((item) => item.stockCode === 'sh000016');
+    expect(derived).toBeDefined();
+    expect(derived?.assetType).toBe('index');
+  });
+
+  it('does not replace the selected report when another stock task completes', async () => {
+    const otherReport = {
+      ...historyReport,
+      meta: {
+        ...historyReport.meta,
+        id: 3,
+        queryId: 'q-3',
+        stockCode: 'AAPL',
+        stockName: 'Apple',
+      },
+    };
+    const latestItem = {
+      ...historyItem,
+      id: 2,
+      queryId: 'q-2',
+      createdAt: '2026-03-18T09:00:00Z',
+    };
+
+    useStockPoolStore.setState({
+      historyItems: [historyItem],
+      selectedReport: otherReport,
+    });
+    vi.mocked(historyApi.getList).mockResolvedValue({
+      total: 2,
+      page: 1,
+      limit: 20,
+      items: [latestItem, historyItem],
+    });
+
+    await useStockPoolStore.getState().refreshHistoryForCompletedTask(createTask({
+      status: 'completed',
+      progress: 100,
+    }));
+
+    const state = useStockPoolStore.getState();
+    expect(historyApi.getDetail).not.toHaveBeenCalled();
+    expect(state.historyItems.map((item) => item.id)).toEqual([2, 1]);
+    expect(state.selectedReport?.meta.stockCode).toBe('AAPL');
+  });
+
+  it('does not auto-switch to completed-task latest when the selected report changed before the refresh response returns', async () => {
+    const latestItem = {
+      ...historyItem,
+      id: 2,
+      queryId: 'q-2',
+      createdAt: '2026-03-18T09:00:00Z',
+    };
+    const latestCompletedReport = {
+      ...historyReport,
+      meta: {
+        ...historyReport.meta,
+        id: 2,
+        queryId: 'q-2',
+        createdAt: '2026-03-18T09:00:00Z',
+      },
+    };
+    const switchedReport = {
+      ...historyReport,
+      meta: {
+        ...historyReport.meta,
+        id: 3,
+        queryId: 'q-3',
+      },
+    };
+    const completedRefreshResponse = createDeferred<HistoryListResponse>();
+
+    useStockPoolStore.setState({
+      historyItems: [historyItem],
+      selectedReport: historyReport,
+    });
+    vi.mocked(historyApi.getList).mockReturnValue(completedRefreshResponse.promise);
+    vi.mocked(historyApi.getDetail).mockResolvedValue(latestCompletedReport);
+
+    const completedRefreshPromise = useStockPoolStore.getState().refreshHistoryForCompletedTask(createTask({
+      status: 'completed',
+      progress: 100,
+    }));
+
+    useStockPoolStore.setState({
+      selectedReport: switchedReport,
+    });
+
+    completedRefreshResponse.resolve({
+      total: 2,
+      page: 1,
+      limit: 20,
+      items: [latestItem, historyItem],
+    });
+    await completedRefreshPromise;
+
+    const state = useStockPoolStore.getState();
+    expect(state.historyItems.map((item) => item.id)).toEqual([2, 1]);
+    expect(state.selectedReport?.meta.id).toBe(3);
+    expect(historyApi.getDetail).not.toHaveBeenCalled();
+  });
+
+  it('does not auto-switch report when user selection is pending during completed-task refresh', async () => {
+    const latestItem = {
+      ...historyItem,
+      id: 2,
+      queryId: 'q-2',
+      createdAt: '2026-03-18T09:00:00Z',
+    };
+    const completedRefreshResponse = createDeferred<HistoryListResponse>();
+    const userSelectionDetail = createDeferred<AnalysisReport>();
+    const userSelectionReport = {
+      ...historyReport,
+      meta: {
+        ...historyReport.meta,
+        id: 3,
+        queryId: 'q-3',
+        stockCode: 'AAPL',
+        stockName: 'Apple',
+        createdAt: '2026-03-18T07:00:00Z',
+      },
+    };
+    const latestCompletedReport = {
+      ...historyReport,
+      meta: {
+        ...historyReport.meta,
+        id: 2,
+        queryId: 'q-2',
+        createdAt: '2026-03-18T09:00:00Z',
+      },
+    };
+
+    useStockPoolStore.setState({
+      historyItems: [
+        historyItem,
+        {
+          ...historyItem,
+          id: 3,
+          queryId: 'q-3',
+          stockCode: 'AAPL',
+          stockName: 'Apple',
+          createdAt: '2026-03-18T07:00:00Z',
+        },
+      ],
+      selectedReport: historyReport,
+    });
+    vi.mocked(historyApi.getList).mockReturnValueOnce(completedRefreshResponse.promise);
+    vi.mocked(historyApi.getDetail)
+      .mockReturnValueOnce(userSelectionDetail.promise)
+      .mockResolvedValue(latestCompletedReport);
+
+    const completedRefreshPromise = useStockPoolStore.getState().refreshHistoryForCompletedTask(
+      createTask({
+        status: 'completed',
+        progress: 100,
+      }),
+    );
+    const manualSelectionPromise = useStockPoolStore.getState().selectHistoryItem(3);
+
+    completedRefreshResponse.resolve({
+      total: 2,
+      page: 1,
+      limit: 20,
+      items: [latestItem, historyItem],
+    });
+    await completedRefreshPromise;
+
+    const midState = useStockPoolStore.getState();
+    expect(midState.selectedReport?.meta.id).toBe(historyReport.meta.id);
+    expect(historyApi.getDetail).toHaveBeenCalledWith(3);
+    expect(historyApi.getDetail).toHaveBeenCalledTimes(1);
+
+    userSelectionDetail.resolve(userSelectionReport);
+    await manualSelectionPromise;
+
+    const state = useStockPoolStore.getState();
+    expect(state.selectedReport?.meta.id).toBe(3);
+    expect(state.selectedReport?.meta.stockCode).toBe('AAPL');
+    expect(state.historyItems.map((item) => item.id)).toEqual([2, 1, 3]);
   });
 
   it('ignores late history responses after dashboard reset', async () => {
@@ -586,7 +1235,7 @@ describe('stockPoolStore', () => {
     await useStockPoolStore.getState().refreshActiveTasks();
 
     expect(analysisApi.getTasks).toHaveBeenCalledWith({
-      status: 'pending,processing',
+      status: 'pending,processing,cancel_requested',
       limit: 100,
     });
     expect(useStockPoolStore.getState().activeTasks).toHaveLength(0);
@@ -641,6 +1290,96 @@ describe('stockPoolStore', () => {
     expect(useStockPoolStore.getState().activeTasks).toEqual([updatedTask, newTask]);
   });
 
+  it('does not let a stale active-task snapshot regress SSE progress or overwrite its stage message (OR-COR-d7087714)', async () => {
+    const staleSnapshot = createDeferred<TaskListResponse>();
+    const initialTask = createTask({
+      taskId: 'task-mr-progress',
+      stockCode: 'market_review',
+      stockName: '大盘复盘',
+      reportType: 'market_review',
+      status: 'processing',
+      progress: 58,
+      message: '正在检索市场资讯与热点新闻...',
+    });
+    const sseAdvancedTask = createTask({
+      taskId: 'task-mr-progress',
+      stockCode: 'market_review',
+      stockName: '大盘复盘',
+      reportType: 'market_review',
+      status: 'processing',
+      progress: 70,
+      message: '正在调用大模型生成复盘报告（等待模型响应）...',
+    });
+
+    useStockPoolStore.getState().syncTaskCreated(initialTask);
+    vi.mocked(analysisApi.getTasks).mockReturnValueOnce(staleSnapshot.promise);
+
+    const refreshPromise = useStockPoolStore.getState().refreshActiveTasks();
+
+    // SSE advances the task while the task-list snapshot request is in flight.
+    useStockPoolStore.getState().syncTaskUpdated(sseAdvancedTask);
+    expect(useStockPoolStore.getState().activeTasks).toEqual([sseAdvancedTask]);
+
+    // Stale snapshot resolves later with the older 58% state.
+    staleSnapshot.resolve(createTaskListResponse([initialTask]));
+    await refreshPromise;
+
+    expect(useStockPoolStore.getState().activeTasks).toEqual([sseAdvancedTask]);
+  });
+
+  it('preserves terminal status and newer same-progress SSE message against stale task-list snapshots (OR-COR-d7087714)', async () => {
+    const staleSnapshot = createDeferred<TaskListResponse>();
+    const processingTask = createTask({
+      taskId: 'task-mr-terminal',
+      stockCode: 'market_review',
+      stockName: '大盘复盘',
+      reportType: 'market_review',
+      status: 'processing',
+      progress: 58,
+      message: '正在检索市场资讯与热点新闻...',
+    });
+    const completedTask = createTask({
+      taskId: 'task-mr-terminal',
+      stockCode: 'market_review',
+      stockName: '大盘复盘',
+      reportType: 'market_review',
+      status: 'completed',
+      progress: 100,
+      message: '任务执行完成',
+    });
+    const sameProgressInitial = createTask({
+      taskId: 'task-mr-same-progress',
+      stockCode: 'market_review',
+      stockName: '大盘复盘',
+      reportType: 'market_review',
+      status: 'processing',
+      progress: 70,
+      message: '正在检索市场资讯与热点新闻...',
+    });
+    const sameProgressNewer = createTask({
+      taskId: 'task-mr-same-progress',
+      stockCode: 'market_review',
+      stockName: '大盘复盘',
+      reportType: 'market_review',
+      status: 'processing',
+      progress: 70,
+      message: '正在调用大模型生成复盘报告（等待模型响应）...',
+    });
+
+    useStockPoolStore.getState().syncTaskCreated(processingTask);
+    useStockPoolStore.getState().syncTaskCreated(sameProgressInitial);
+    vi.mocked(analysisApi.getTasks).mockReturnValueOnce(staleSnapshot.promise);
+
+    const refreshPromise = useStockPoolStore.getState().refreshActiveTasks();
+    useStockPoolStore.getState().syncTaskUpdated(completedTask);
+    useStockPoolStore.getState().syncTaskUpdated(sameProgressNewer);
+
+    staleSnapshot.resolve(createTaskListResponse([processingTask, sameProgressInitial]));
+    await refreshPromise;
+
+    expect(useStockPoolStore.getState().activeTasks).toEqual([completedTask, sameProgressNewer]);
+  });
+
   it('does not re-add dismissed tasks from backend reconciliation', async () => {
     const dismissedTask = createTask();
     useStockPoolStore.getState().syncTaskCreated(dismissedTask);
@@ -688,6 +1427,24 @@ describe('stockPoolStore', () => {
     expect(useStockPoolStore.getState().activeTasks).toEqual([localTask, remoteTask]);
   });
 
+  it('prunes stale local tasks when a complete backend snapshot contains cancel-requested tasks', async () => {
+    const staleTask = createTask({ taskId: 'task-stale', status: 'processing' });
+    const cancelRequestedTask = createTask({
+      taskId: 'task-cancel-requested',
+      status: 'cancel_requested',
+      progress: 60,
+      message: '正在取消任务',
+    });
+    useStockPoolStore.getState().syncTaskCreated(staleTask);
+    vi.mocked(analysisApi.getTasks).mockResolvedValue(
+      createTaskListResponse([cancelRequestedTask]),
+    );
+
+    await useStockPoolStore.getState().refreshActiveTasks();
+
+    expect(useStockPoolStore.getState().activeTasks).toEqual([cancelRequestedTask]);
+  });
+
   it('keeps active tasks unchanged when backend reconciliation fails', async () => {
     const activeTask = createTask();
     useStockPoolStore.getState().syncTaskCreated(activeTask);
@@ -713,5 +1470,195 @@ describe('stockPoolStore', () => {
       stockCode: '600519',
       forceRefresh: true,
     }));
+  });
+
+  it('clears stock-bar loading when a refresh supersedes the initial load', async () => {
+    const initialStockBarRequest = createDeferred<StockBarResponse>();
+    const refreshStockBarRequest = createDeferred<StockBarResponse>();
+
+    vi.mocked(historyApi.getStockBarList)
+      .mockReturnValueOnce(initialStockBarRequest.promise)
+      .mockReturnValueOnce(refreshStockBarRequest.promise);
+
+    const initialPromise = useStockPoolStore.getState().loadStockBar();
+    expect(useStockPoolStore.getState().isLoadingStockBar).toBe(true);
+
+    const refreshPromise = useStockPoolStore.getState().refreshStockBar();
+    expect(useStockPoolStore.getState().isLoadingStockBar).toBe(true);
+    refreshStockBarRequest.resolve({
+      total: 1,
+      items: [stockBarItem],
+    });
+    await refreshPromise;
+
+    expect(useStockPoolStore.getState().isLoadingStockBar).toBe(false);
+
+    initialStockBarRequest.resolve({
+      total: 0,
+      items: [],
+    });
+    await initialPromise;
+
+    expect(useStockPoolStore.getState().stockBarItems).toEqual([stockBarItem]);
+    expect(useStockPoolStore.getState().isLoadingStockBar).toBe(false);
+  });
+
+  it('keeps stock-bar failure state when a stale older request succeeds after a newer failure', async () => {
+    const staleStockBarRequest = createDeferred<StockBarResponse>();
+    const latestStockBarRequest = createDeferred<StockBarResponse>();
+
+    vi.mocked(historyApi.getStockBarList)
+      .mockReturnValueOnce(staleStockBarRequest.promise)
+      .mockReturnValueOnce(latestStockBarRequest.promise);
+
+    const stalePromise = useStockPoolStore.getState().refreshStockBar();
+    const latestPromise = useStockPoolStore.getState().refreshStockBar();
+
+    latestStockBarRequest.reject(new Error('latest failed'));
+    staleStockBarRequest.resolve({
+      total: 1,
+      items: [stockBarItem],
+    });
+
+    await Promise.all([stalePromise, latestPromise]);
+
+    const stateAfterLatest = useStockPoolStore.getState();
+    expect(stateAfterLatest.stockBarRefreshFailed).toBe(true);
+
+    expect(stateAfterLatest.stockBarItems).toEqual([]);
+  });
+
+  it('keeps newer stock-bar results when a stale earlier request fails after newer success', async () => {
+    const staleStockBarRequest = createDeferred<StockBarResponse>();
+    const latestStockBarRequest = createDeferred<StockBarResponse>();
+
+    const latestItems = [
+      {
+        ...stockBarItem,
+        id: 8,
+      },
+    ];
+    const staleItems = [
+      {
+        ...stockBarItem,
+        id: 9,
+      },
+    ];
+
+    vi.mocked(historyApi.getStockBarList)
+      .mockReturnValueOnce(staleStockBarRequest.promise)
+      .mockReturnValueOnce(latestStockBarRequest.promise);
+
+    const stalePromise = useStockPoolStore.getState().refreshStockBar();
+    const latestPromise = useStockPoolStore.getState().refreshStockBar();
+
+    latestStockBarRequest.resolve({
+      total: latestItems.length,
+      items: latestItems,
+    });
+    await latestPromise;
+
+    staleStockBarRequest.resolve({
+      total: staleItems.length,
+      items: staleItems,
+    });
+    await stalePromise;
+
+    const finalState = useStockPoolStore.getState();
+    expect(finalState.stockBarItems).toEqual(latestItems);
+    expect(finalState.stockBarRefreshFailed).toBe(false);
+  });
+
+  describe('localization (EN)', () => {
+    afterEach(() => {
+      window.localStorage.removeItem(UI_LANGUAGE_STORAGE_KEY);
+      document.documentElement.lang = '';
+    });
+
+    it('localizes validation, duplicate task, and failed task errors in English', async () => {
+      window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'en');
+
+      await useStockPoolStore.getState().submitAnalysis({ stockCode: '' });
+      expect(useStockPoolStore.getState().inputError).toBe('Please enter a stock code');
+
+      await useStockPoolStore.getState().submitAnalysis({ stockCode: 'AAPL??' });
+      expect(useStockPoolStore.getState().inputError).toBe('Please enter a valid stock code or stock name');
+
+      vi.mocked(analysisApi.analyzeAsync).mockRejectedValueOnce(new DuplicateTaskError('AAPL', 'task-dup'));
+      await useStockPoolStore.getState().submitAnalysis({ stockCode: 'AAPL' });
+      expect(useStockPoolStore.getState().duplicateError).toBe(
+        'Stock AAPL is already being analyzed; please wait for it to finish',
+      );
+
+      useStockPoolStore.getState().syncTaskFailed({
+        taskId: 'task-fail-en',
+        stockCode: 'AAPL',
+        stockName: 'Apple',
+        status: 'failed',
+        progress: 100,
+        reportType: 'detailed',
+        createdAt: '2026-03-18T08:00:00Z',
+        error: '',
+      });
+      expect(useStockPoolStore.getState().error).toMatchObject({
+        title: 'Request Failed',
+        message: 'Analysis failed',
+      });
+      expect(localizeParsedApiError(useStockPoolStore.getState().error!, 'zh')).toMatchObject({
+        title: '请求失败',
+        message: '分析失败',
+      });
+    });
+
+    it('uses the active language when DuplicateTaskError resolves after an in-flight switch', async () => {
+      window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'zh');
+      document.documentElement.lang = 'zh-CN';
+      const deferred = createDeferred<never>();
+      vi.mocked(analysisApi.analyzeAsync).mockReturnValueOnce(deferred.promise);
+
+      const pending = useStockPoolStore.getState().submitAnalysis({ stockCode: '600519' });
+      document.documentElement.lang = 'en';
+      deferred.reject(new DuplicateTaskError('600519', 'task-dup-switch'));
+      await pending;
+
+      expect(useStockPoolStore.getState().duplicateError).toBe(
+        'Stock 600519 is already being analyzed; please wait for it to finish',
+      );
+    });
+
+    it('re-localizes settled inputError and duplicateError across UI language changes (OR-COR-2f91c84a)', async () => {
+      window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'zh');
+
+      await useStockPoolStore.getState().submitAnalysis({ stockCode: '' });
+      expect(useStockPoolStore.getState().inputError).toBe('请输入股票代码');
+      expect(localizeStockPoolInputError(useStockPoolStore.getState(), 'en')).toBe('Please enter a stock code');
+
+      await useStockPoolStore.getState().submitAnalysis({ stockCode: '600519??' });
+      expect(useStockPoolStore.getState().inputError).toBe('请输入有效的股票代码或股票名称');
+      expect(localizeStockPoolInputError(useStockPoolStore.getState(), 'en')).toBe(
+        'Please enter a valid stock code or stock name',
+      );
+
+      await useStockPoolStore.getState().submitAnalysis({ stockCode: '1234567', selectionSource: 'autocomplete' });
+      expect(useStockPoolStore.getState().inputError).toBe('股票代码格式不正确');
+      expect(localizeStockPoolInputError(useStockPoolStore.getState(), 'en')).toBe(
+        'Invalid stock code format',
+      );
+
+      vi.mocked(analysisApi.analyzeAsync).mockRejectedValueOnce(new DuplicateTaskError('600519', 'task-dup-settled'));
+      await useStockPoolStore.getState().submitAnalysis({ stockCode: '600519' });
+      expect(useStockPoolStore.getState().duplicateError).toBe('股票 600519 正在分析中，请等待完成');
+      expect(localizeStockPoolDuplicateError(useStockPoolStore.getState(), 'en')).toBe(
+        'Stock 600519 is already being analyzed; please wait for it to finish',
+      );
+
+      // Direct manual overrides bypass the stored resolver safely.
+      useStockPoolStore.setState({ duplicateError: 'Custom banner message' });
+      expect(localizeStockPoolDuplicateError(useStockPoolStore.getState(), 'en')).toBe('Custom banner message');
+
+      useStockPoolStore.getState().clearInlineMessages();
+      expect(useStockPoolStore.getState().inputError).toBeUndefined();
+      expect(useStockPoolStore.getState().duplicateError).toBeNull();
+    });
   });
 });

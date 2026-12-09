@@ -17,14 +17,22 @@ from src.storage import AnalysisHistory, DatabaseManager
 
 logger = logging.getLogger(__name__)
 
-MARKET_LIGHT_REGIONS = frozenset({"cn", "hk", "us"})
+MARKET_LIGHT_REGIONS = frozenset({"cn", "hk", "us", "jp", "kr"})
+MARKET_LIGHT_ALERT_REGIONS = frozenset({"cn", "hk", "us"})
 MARKET_LIGHT_HISTORY_BATCH_SIZE = 100
 
 
 def normalize_market_region(region: str) -> str:
     value = str(region or "").strip().lower()
     if value not in MARKET_LIGHT_REGIONS:
-        raise ValueError(f"market target must be one of cn, hk, us: {region}")
+        raise ValueError(f"market target must be one of cn, hk, us, jp, kr: {region}")
+    return value
+
+
+def normalize_market_alert_region(region: str) -> str:
+    value = str(region or "").strip().lower()
+    if value not in MARKET_LIGHT_ALERT_REGIONS:
+        raise ValueError(f"market alert target must be one of cn, hk, us: {region}")
     return value
 
 
@@ -85,7 +93,7 @@ def load_previous_snapshot(
             elif trade_date < best_trade_date:
                 continue
             try:
-                candidate = MarketLightSnapshot.model_validate(snapshot).model_dump()
+                candidate = MarketLightSnapshot.model_validate(snapshot).model_dump(exclude_none=True)
             except Exception as exc:
                 logger.warning(
                     "invalid persisted market light snapshot: row_id=%s region=%s trade_date=%s error=%s",

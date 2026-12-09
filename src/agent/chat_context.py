@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import logging
-import math
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -13,6 +12,7 @@ from src.config import (
     get_effective_agent_primary_model,
     get_effective_agent_models_to_try,
 )
+from src.agent.litellm_route_resolution import resolve_agent_litellm_route
 from src.agent.provider_trace import (
     TRACE_MODEL_KEY,
     TRACE_PROVIDER_KEY,
@@ -21,7 +21,9 @@ from src.agent.provider_trace import (
     strip_trace_metadata,
     trace_model_matches,
 )
-from src.storage import get_db, persist_llm_usage
+from src.llm.transport import estimate_tokens, estimate_tokens_fallback
+from src.llm.usage import should_persist_usage_telemetry
+from src.storage import ChatSessionStateConflict, DatabaseManager, get_db, persist_llm_usage
 
 logger = logging.getLogger(__name__)
 
@@ -83,14 +85,11 @@ def estimate_text_tokens(text: str, config: Any) -> int:
     """Estimate tokens deterministically enough for compression decisions."""
     normalized_text = text or ""
     try:
-        import litellm  # type: ignore
-
         model = get_effective_agent_primary_model(config)
-        count = litellm.token_counter(model=model, text=normalized_text)
-        return max(0, int(count or 0))
+        return estimate_tokens(normalized_text, model=model)
     except Exception as exc:
         logger.debug("Token counter failed; using character heuristic: %s", exc)
-        return int(math.ceil(len(normalized_text) / 3))
+        return estimate_tokens_fallback(normalized_text)
 
 
 def estimate_messages_tokens(messages: Sequence[Dict[str, Any]], config: Any) -> int:
@@ -119,9 +118,20 @@ def build_visible_chat_history(
     session_id: str,
     llm_adapter: Any,
     config: Any,
+    *,
+    allow_llm_compression: bool = True,
+    db_manager: Optional[DatabaseManager] = None,
+    source_snapshot: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, str]]:
     """Return visible chat history according to the compression state table."""
-    state = _build_visible_history_state(session_id, llm_adapter, config)
+    state = _build_visible_history_state(
+        session_id,
+        llm_adapter,
+        config,
+        allow_llm_compression=allow_llm_compression,
+        db_manager=db_manager,
+        source_snapshot=source_snapshot,
+    )
     return _strip_internal_message_ids(state.messages)
 
 
@@ -129,6 +139,9 @@ def build_agent_chat_context_bundle(
     session_id: str,
     llm_adapter: Any,
     config: Any,
+    *,
+    db_manager: Optional[DatabaseManager] = None,
+    source_snapshot: Optional[Dict[str, Any]] = None,
 ) -> AgentChatContextBundle:
     """Return id-spliced visible history plus provider trace messages.
 
@@ -136,14 +149,20 @@ def build_agent_chat_context_bundle(
     factual context and the current user after these messages, preserving the
     existing request assembly order.
     """
-    state = _build_visible_history_state(session_id, llm_adapter, config)
+    db = db_manager if db_manager is not None else get_db()
+    snapshot = _history_snapshot(db, session_id, source_snapshot)
+    state = _build_visible_history_state(
+        session_id, llm_adapter, config, db_manager=db, source_snapshot=snapshot,
+    )
     diagnostics = TraceDiagnostics(visible_tokens=state.visible_tokens)
-    db = get_db()
-    candidate_models = get_effective_agent_models_to_try(config)
-    if not candidate_models:
+    resolution = resolve_agent_litellm_route(config)
+    candidate_models = resolution.models_to_try if resolution.available else []
+    if not candidate_models and not resolution.reason:
+        candidate_models = get_effective_agent_models_to_try(config)
+    if not candidate_models and not resolution.reason:
         candidate_models = [get_effective_agent_primary_model(config)]
     candidate_trace_targets = _build_trace_match_targets(candidate_models, config)
-    turns = db.get_agent_provider_turns(session_id, must_roundtrip_only=True)
+    turns = snapshot["provider_turns"]
     traces_by_anchor: Dict[int, List[Dict[str, Any]]] = {}
     pending_trace_tokens = 0
     pending_trace_count = 0
@@ -204,7 +223,17 @@ def build_agent_chat_context_bundle(
     for msg in state.messages:
         msg_id = _coerce_int(msg.get("_message_id"), default=0)
         if msg_id and msg_id in traces_by_anchor:
-            merged.extend(traces_by_anchor[msg_id])
+            for trace_msg in traces_by_anchor[msg_id]:
+                if trace_msg.get("final_answer_reasoning") and msg.get("role") == "assistant":
+                    if trace_msg.get("reasoning_content") is not None:
+                        msg = dict(msg)
+                        msg["reasoning_content"] = trace_msg["reasoning_content"]
+                        if trace_msg.get(TRACE_PROVIDER_KEY):
+                            msg["_trace_reasoning_provider"] = trace_msg[TRACE_PROVIDER_KEY]
+                        if trace_msg.get(TRACE_MODEL_KEY):
+                            msg["_trace_reasoning_model"] = trace_msg[TRACE_MODEL_KEY]
+                else:
+                    merged.append(trace_msg)
         merged.append(msg)
 
     return AgentChatContextBundle(
@@ -217,11 +246,17 @@ def _build_visible_history_state(
     session_id: str,
     llm_adapter: Any,
     config: Any,
+    *,
+    allow_llm_compression: bool = True,
+    db_manager: Optional[DatabaseManager] = None,
+    source_snapshot: Optional[Dict[str, Any]] = None,
 ) -> VisibleHistoryState:
     """Return visible history with private ``_message_id`` anchors."""
-    db = get_db()
-    if not getattr(config, "agent_context_compression_enabled", False):
-        selected = _load_visible_messages(session_id, limit=20)
+    db = db_manager if db_manager is not None else get_db()
+    snapshot = _history_snapshot(db, session_id, source_snapshot)
+    visible_messages = _visible_messages_from_rows(snapshot["messages"])
+    if not allow_llm_compression or not getattr(config, "agent_context_compression_enabled", False):
+        selected = visible_messages[-20:]
         messages = _to_chat_messages(selected, include_ids=True)
         return VisibleHistoryState(
             messages=messages,
@@ -229,11 +264,10 @@ def _build_visible_history_state(
             visible_tokens=estimate_messages_tokens(_strip_internal_message_ids(messages), config),
         )
 
-    visible_messages = _load_visible_messages(session_id)
     if not visible_messages:
         return VisibleHistoryState(messages=[], visible_ids=set(), visible_tokens=0)
 
-    summary_record = db.get_conversation_summary(session_id)
+    summary_record = snapshot["summary"]
     previous_summary = (summary_record or {}).get("summary") or ""
     covered_message_id = _coerce_int((summary_record or {}).get("covered_message_id"), default=0)
     preset = get_agent_context_compression_preset(
@@ -310,18 +344,42 @@ def _build_visible_history_state(
     if summary_text:
         new_covered_message_id = max(msg.id for msg in to_summarize)
         estimated_tokens = estimate_text_tokens(summary_text, config)
-        db.upsert_conversation_summary(
+        saved = db.upsert_conversation_summary(
             session_id=session_id,
             summary=summary_text,
             covered_message_id=new_covered_message_id,
             source_message_count=len(to_summarize),
             estimated_tokens=estimated_tokens,
+            source_snapshot=snapshot,
         )
-        persist_llm_usage(
-            getattr(response, "usage", {}) or {},
-            getattr(response, "model", "") or get_effective_agent_primary_model(config) or "unknown",
-            call_type="agent",
-        )
+        usage = getattr(response, "usage", {}) or {}
+        if should_persist_usage_telemetry(usage):
+            persist_llm_usage(
+                usage,
+                getattr(response, "model", "") or get_effective_agent_primary_model(config) or "unknown",
+                call_type="agent",
+            )
+        if not saved:
+            current = db.read_chat_session_snapshot(session_id)
+            if current["session_generation"] != snapshot["session_generation"]:
+                raise ChatSessionStateConflict()
+            # A concurrent compressor won the coverage CAS. Never inject the
+            # discarded result or call the model again; use the saved history.
+            current_summary = current["summary"]
+            current_visible = _visible_messages_from_rows(current["messages"])
+            if current_summary:
+                current_visible = [message for message in current_visible
+                                   if message.id > current_summary["covered_message_id"]]
+                messages = [build_summary_message(current_summary["summary"])]
+            else:
+                current_visible = current_visible[-20:]
+                messages = []
+            messages += _to_chat_messages(current_visible, include_ids=True)
+            return VisibleHistoryState(
+                messages=messages,
+                visible_ids={message.id for message in current_visible},
+                visible_tokens=estimate_messages_tokens(_strip_internal_message_ids(messages), config),
+            )
         messages = [build_summary_message(summary_text)] + _to_chat_messages(protected_tail, include_ids=True)
         return VisibleHistoryState(
             messages=messages,
@@ -348,8 +406,20 @@ def _build_visible_history_state(
     )
 
 
-def _load_visible_messages(session_id: str, *, limit: Optional[int] = None) -> List[VisibleMessage]:
-    rows = get_db().get_visible_conversation_messages(session_id, limit=limit)
+def _history_snapshot(
+    db: DatabaseManager, session_id: str, snapshot: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    if snapshot is None:
+        generation = db.ensure_chat_session_generation(session_id)
+        snapshot = db.read_chat_session_snapshot(session_id)
+        if snapshot["session_generation"] != generation:
+            raise ChatSessionStateConflict()
+    if snapshot["session_id"] != session_id or not snapshot["session_generation"]:
+        raise ChatSessionStateConflict()
+    return snapshot
+
+
+def _visible_messages_from_rows(rows: Sequence[Dict[str, Any]]) -> List[VisibleMessage]:
     messages = []
     for row in rows:
         role = str(row.get("role") or "")

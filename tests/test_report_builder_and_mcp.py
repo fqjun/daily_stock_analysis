@@ -1,0 +1,460 @@
+# -*- coding: utf-8 -*-
+"""Tests for shared report builder parity and optional read-only stdio MCP server."""
+
+from __future__ import annotations
+
+import builtins
+import io
+import asyncio
+import unittest
+from contextlib import redirect_stderr
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+from src.config import Config
+from src.mcp_server import McpReadOnlySurface, build_mcp_server, main as mcp_main
+from src.services.report_builder_service import build_analysis_report_payload
+
+
+class ReportBuilderParityTestCase(unittest.TestCase):
+    def test_service_and_rest_report_payloads_match(self) -> None:
+        from api.v1.schemas.history import (
+            AnalysisReport,
+            ReportDetails,
+            ReportMeta,
+            ReportStrategy,
+            ReportSummary,
+        )
+
+        report_data = {
+            "meta": {
+                "query_id": "q-parity-1",
+                "stock_code": "600519",
+                "stock_name": "贵州茅台",
+                "report_type": "detailed",
+                "report_language": "zh",
+                "created_at": "2026-11-18T10:00:00",
+                "current_price": 1500.0,
+                "change_pct": 1.25,
+                "model_used": "gemini/gemini-3.6-flash",
+            },
+            "summary": {
+                "analysis_summary": "趋势稳健，关注回踩机会",
+                "operation_advice": "买入",
+                "trend_prediction": "看多",
+                "sentiment_score": 78,
+                "sentiment_label": "乐观",
+            },
+            "strategy": {
+                "ideal_buy": 1480.0,
+                "secondary_buy": "1450.0",
+                "stop_loss": 1420.0,
+                "take_profit": 1620.0,
+            },
+            "details": {
+                "news_content": "基本面稳健",
+                "raw_result": {
+                    "operation_advice": "买入",
+                    "sentiment_score": 78,
+                    "action": "buy",
+                },
+            },
+        }
+        service_payload = build_analysis_report_payload(
+            report_data=report_data,
+            query_id="q-parity-1",
+            stock_code="600519",
+            stock_name="贵州茅台",
+        )
+        rest_model = AnalysisReport(
+            meta=ReportMeta(**service_payload["meta"]),
+            summary=ReportSummary(**service_payload["summary"]),
+            strategy=ReportStrategy(**service_payload["strategy"]),
+            details=ReportDetails(**service_payload["details"]),
+            structured_report=service_payload.get("structured_report"),
+        )
+        rest_payload = rest_model.model_dump(mode="json")
+
+        self.assertEqual(rest_payload["meta"], service_payload["meta"])
+        self.assertEqual(rest_payload["summary"], service_payload["summary"])
+        self.assertEqual(rest_payload["strategy"], service_payload["strategy"])
+        self.assertEqual(rest_payload["structured_report"], service_payload["structured_report"])
+
+        # Also validate endpoint helper directly when full API runtime deps are available.
+        try:
+            from api.v1.endpoints.analysis import _build_analysis_report
+        except ModuleNotFoundError:
+            return
+        endpoint_model = _build_analysis_report(
+            report_data=report_data,
+            query_id="q-parity-1",
+            stock_code="600519",
+            stock_name="贵州茅台",
+        )
+        self.assertEqual(endpoint_model.model_dump(mode="json"), rest_payload)
+
+    def test_builder_strips_echoed_sniper_and_position_prefixes_without_mutating_caller(self) -> None:
+        raw_result = {
+            "operation_advice": "买入",
+            "sentiment_score": 82,
+            "action": "buy",
+            "dashboard": {
+                "core_conclusion": {
+                    "position_advice": {
+                        "no_position": "建议仓位：回踩 MA5 分批建仓 30%",
+                        "has_position": "继续持有，跌破 MA20 减仓",
+                    }
+                },
+                "battle_plan": {
+                    "sniper_points": {
+                        "ideal_buy": "理想买入点：23.30元（回踩MA5支撑）",
+                        "secondary_buy": "次优买入点：22.80元（MA10附近）",
+                        "stop_loss": "止损位：—",
+                        "take_profit": "Target: $30.00",
+                    },
+                    "position_strategy": {
+                        "suggested_position": "Position Size: 30%-40%",
+                    },
+                },
+            },
+        }
+        report_data = {
+            "meta": {"query_id": "q-clean-1", "stock_code": "600519", "report_language": "zh"},
+            "summary": {"operation_advice": "买入", "sentiment_score": 82},
+            "strategy": {
+                "ideal_buy": "理想买入点：23.30元（回踩MA5支撑）",
+                "secondary_buy": "Secondary Entry: 22.80元",
+                "stop_loss": "止损位：N/A",
+                "take_profit": "目标位：28.50元（前高压力）",
+            },
+            "details": {"raw_result": raw_result},
+            "structured_report": {
+                "position_advice": "建议仓位：30%",
+                "sniper_points": {"ideal_buy": "理想买入点：23.30元"},
+            },
+        }
+
+        payload = build_analysis_report_payload(
+            report_data=report_data,
+            query_id="q-clean-1",
+            stock_code="600519",
+            stock_name="贵州茅台",
+        )
+
+        self.assertEqual(
+            payload["strategy"],
+            {
+                "ideal_buy": "23.30元（回踩MA5支撑）",
+                "secondary_buy": "22.80元",
+                "stop_loss": None,
+                "take_profit": "28.50元（前高压力）",
+            },
+        )
+        cleaned_dash = payload["details"]["raw_result"]["dashboard"]
+        self.assertEqual(
+            cleaned_dash["battle_plan"]["sniper_points"],
+            {
+                "ideal_buy": "23.30元（回踩MA5支撑）",
+                "secondary_buy": "22.80元（MA10附近）",
+                "stop_loss": None,
+                "take_profit": "$30.00",
+            },
+        )
+        self.assertEqual(
+            cleaned_dash["battle_plan"]["position_strategy"]["suggested_position"],
+            "30%-40%",
+        )
+        self.assertEqual(
+            cleaned_dash["core_conclusion"]["position_advice"]["no_position"],
+            "回踩 MA5 分批建仓 30%",
+        )
+        self.assertEqual(payload["structured_report"]["position_advice"], "30%")
+        self.assertEqual(payload["structured_report"]["sniper_points"]["ideal_buy"], "23.30元")
+        # Caller input dicts must remain untouched.
+        self.assertEqual(
+            raw_result["dashboard"]["battle_plan"]["sniper_points"]["ideal_buy"],
+            "理想买入点：23.30元（回踩MA5支撑）",
+        )
+
+    def test_builder_preserves_native_numeric_sniper_points_in_raw_result_and_structured_report(self) -> None:
+        raw_result = {
+            "operation_advice": "买入",
+            "sentiment_score": 80,
+            "action": "buy",
+            "dashboard": {
+                "battle_plan": {
+                    "sniper_points": {
+                        "ideal_buy": 23.3,
+                        "secondary_buy": 0,
+                        "stop_loss": "止损位：21.00元",
+                        "take_profit": 28,
+                    }
+                }
+            },
+        }
+        report_data = {
+            "meta": {"query_id": "q-num-1", "stock_code": "600519", "report_language": "zh"},
+            "summary": {"operation_advice": "买入", "sentiment_score": 80},
+            "strategy": {
+                "ideal_buy": 23.3,
+                "secondary_buy": 0,
+                "stop_loss": "止损位：21.00元",
+                "take_profit": 28,
+            },
+            "details": {"raw_result": raw_result},
+            "structured_report": {
+                "sniper_points": {
+                    "ideal_buy": 23.3,
+                    "secondary_buy": 0,
+                    "stop_loss": "止损位：21.00元",
+                }
+            },
+        }
+
+        payload = build_analysis_report_payload(
+            report_data=report_data,
+            query_id="q-num-1",
+            stock_code="600519",
+            stock_name="贵州茅台",
+        )
+
+        # AnalysisReport.strategy uses stringified display fields per ReportStrategy schema.
+        self.assertEqual(
+            payload["strategy"],
+            {
+                "ideal_buy": "23.3",
+                "secondary_buy": "0",
+                "stop_loss": "21.00元",
+                "take_profit": "28",
+            },
+        )
+        # details.raw_result and structured_report must keep native numeric JSON types intact.
+        raw_sniper = payload["details"]["raw_result"]["dashboard"]["battle_plan"]["sniper_points"]
+        self.assertIs(type(raw_sniper["ideal_buy"]), float)
+        self.assertEqual(raw_sniper["ideal_buy"], 23.3)
+        self.assertIs(type(raw_sniper["secondary_buy"]), int)
+        self.assertEqual(raw_sniper["secondary_buy"], 0)
+        self.assertIs(type(raw_sniper["take_profit"]), int)
+        self.assertEqual(raw_sniper["take_profit"], 28)
+        self.assertEqual(raw_sniper["stop_loss"], "21.00元")
+
+        struct_sniper = payload["structured_report"]["sniper_points"]
+        self.assertIs(type(struct_sniper["ideal_buy"]), float)
+        self.assertEqual(struct_sniper["ideal_buy"], 23.3)
+        self.assertIs(type(struct_sniper["secondary_buy"]), int)
+        self.assertEqual(struct_sniper["secondary_buy"], 0)
+        self.assertEqual(struct_sniper["stop_loss"], "21.00元")
+
+
+class McpReadOnlySurfaceTestCase(unittest.TestCase):
+    def test_mcp_surface_excludes_portfolio_and_macro_by_default(self) -> None:
+        cfg = Config(stock_list=["600519"])
+        surface = McpReadOnlySurface(config=cfg, include_macro=False)
+        tool_names = {t["name"] for t in surface.list_tools()}
+
+        self.assertNotIn("get_portfolio_snapshot", tool_names)
+        self.assertFalse(any(name.startswith("fxmacrodata_") for name in tool_names))
+        self.assertIn("get_realtime_quote", tool_names)
+        self.assertIn("resolve_stock", tool_names)
+        self.assertIn("start_stock_analysis", tool_names)
+        self.assertIn("get_analysis_status", tool_names)
+        self.assertIn("get_latest_report", tool_names)
+
+        blocked = surface.call_tool("get_portfolio_snapshot", {})
+        self.assertFalse(blocked["ok"])
+        self.assertEqual(blocked["error"], "tool_not_allowed")
+
+    def test_mcp_resolve_stock_and_start_analysis_defaults_no_notify(self) -> None:
+        cfg = Config(stock_list=["600519"])
+        surface = McpReadOnlySurface(config=cfg)
+
+        idx = surface.call_tool("resolve_stock", {"query": "sh000016"})
+        self.assertTrue(idx["ok"])
+        self.assertEqual(idx["asset_type"], "index")
+
+        bad_type = surface.call_tool(
+            "start_stock_analysis",
+            {"stock_code": "600519", "report_type": "invalid_mode"},
+        )
+        self.assertFalse(bad_type["ok"])
+        self.assertEqual(bad_type["error"], "invalid_arguments")
+
+        fake_task = SimpleNamespace(
+            task_id="task-mcp-1",
+            stock_code="600519",
+            status=SimpleNamespace(value="pending"),
+        )
+        fake_queue = MagicMock()
+        fake_queue.submit_tasks_batch.return_value = ([fake_task], [])
+        with patch("src.services.task_queue.get_task_queue", return_value=fake_queue):
+            started = surface.call_tool("start_stock_analysis", {"stock_code": "600519"})
+
+        self.assertTrue(started["ok"])
+        self.assertFalse(started["notify"])
+        self.assertEqual(started["task_id"], "task-mcp-1")
+        self.assertFalse(fake_queue.submit_tasks_batch.call_args.kwargs["notify"])
+
+        index_queue = MagicMock()
+        index_queue.submit_tasks_batch.return_value = ([fake_task], [])
+        with patch("src.services.task_queue.get_task_queue", return_value=index_queue):
+            surface.call_tool("start_stock_analysis", {"stock_code": "sh000016"})
+        target = index_queue.submit_tasks_batch.call_args.kwargs["analysis_targets"][0]
+        self.assertEqual(target.asset_type, "index")
+        self.assertEqual(target.canonical_id, "sh000016")
+
+    def test_mcp_start_analysis_handles_duplicate_and_rejected_submissions(self) -> None:
+        cfg = Config(stock_list=["600519"])
+        surface = McpReadOnlySurface(config=cfg)
+
+        dup = SimpleNamespace(existing_task_id="task-existing-1")
+        fake_queue = MagicMock()
+        fake_queue.submit_tasks_batch.return_value = ([], [dup])
+        with patch("src.services.task_queue.get_task_queue", return_value=fake_queue):
+            res_dup = surface.call_tool("start_stock_analysis", {"stock_code": "600519"})
+        self.assertTrue(res_dup["ok"])
+        self.assertTrue(res_dup["duplicate"])
+        self.assertEqual(res_dup["task_id"], "task-existing-1")
+
+        fake_queue.submit_tasks_batch.return_value = ([], [])
+        with patch("src.services.task_queue.get_task_queue", return_value=fake_queue):
+            res_rej = surface.call_tool("start_stock_analysis", {"stock_code": "600519"})
+        self.assertFalse(res_rej["ok"])
+        self.assertEqual(res_rej["error"], "submission_rejected")
+
+    def test_mcp_get_latest_report_and_status(self) -> None:
+        cfg = Config(stock_list=["600519"])
+        surface = McpReadOnlySurface(config=cfg)
+
+        fake_queue = MagicMock()
+        fake_queue.get_task.return_value = None
+        with patch("src.services.task_queue.get_task_queue", return_value=fake_queue):
+            missing = surface.call_tool("get_analysis_status", {"task_id": "missing"})
+        self.assertFalse(missing["ok"])
+        self.assertEqual(missing["error"], "not_found")
+
+        found_task = MagicMock()
+        found_task.to_dict.return_value = {
+            "task_id": "task-mcp-2",
+            "status": "completed",
+            "api_key": "sk-secret-value-1234567890",
+        }
+        fake_queue.get_task.return_value = found_task
+        with patch("src.services.task_queue.get_task_queue", return_value=fake_queue):
+            found = surface.call_tool("get_analysis_status", {"task_id": "task-mcp-2"})
+        self.assertTrue(found["ok"])
+        self.assertEqual(found["task_id"], "task-mcp-2")
+        self.assertEqual(found["status"], "completed")
+        self.assertNotIn("sk-secret-value-1234567890", str(found))
+
+        with patch(
+            "src.services.report_builder_service.get_latest_analysis_report_payload",
+            return_value={
+                "meta": {"stock_code": "600519"},
+                "summary": {"action": "buy", "api_key": "sk-report-secret-1234567890"},
+            },
+        ):
+            latest = surface.call_tool("get_latest_report", {"stock_code": "600519"})
+        self.assertTrue(latest["ok"])
+        self.assertEqual(latest["report"]["meta"]["stock_code"], "600519")
+        self.assertNotIn("sk-report-secret-1234567890", str(latest))
+
+    def test_mcp_latest_report_uses_canonical_builder_for_persisted_detail(self) -> None:
+        from src.services import report_builder_service
+
+        record = SimpleNamespace(id=9)
+        detail = {
+            "id": 9,
+            "query_id": "q-9",
+            "storage_stock_code": "600519",
+            "stock_code": "600519",
+            "stock_name": "贵州茅台",
+            "report_type": "detailed",
+            "raw_result": {"action": "buy", "report_language": "en"},
+            "analysis_summary": "summary",
+            "operation_advice": "买入",
+            "action": "buy",
+            "trend_prediction": "看多",
+            "sentiment_score": 80,
+            "sentiment_label": "乐观",
+            "ideal_buy": 1400,
+            "context_snapshot": {},
+        }
+        fake_db = MagicMock()
+        fake_db.get_analysis_history_paginated.return_value = ([record], 1)
+        fake_db.get_latest_fundamental_snapshot.return_value = None
+        fake_history = MagicMock()
+        fake_history._history_code_filter_candidates.return_value = ["600519", "600519.SH"]
+        fake_history.get_history_detail_by_id.return_value = detail
+        with patch("src.storage.DatabaseManager.get_instance", return_value=fake_db), \
+             patch("src.services.history_service.HistoryService", return_value=fake_history):
+            payload = report_builder_service.get_latest_analysis_report_payload("600519")
+        self.assertEqual(payload["meta"]["stock_code"], "600519")
+        self.assertEqual(payload["meta"]["report_language"], "en")
+        self.assertIn("summary", payload)
+        self.assertIn("details", payload)
+        self.assertEqual(payload["summary"]["action"], "buy")
+
+    def test_mcp_cli_reports_install_hint_when_optional_mcp_missing(self) -> None:
+        real_import = builtins.__import__
+
+        def _block_mcp(name, *args, **kwargs):
+            if name == "mcp" or name.startswith("mcp."):
+                raise ImportError("No module named 'mcp'")
+            return real_import(name, *args, **kwargs)
+
+        err_buf = io.StringIO()
+        with patch("builtins.__import__", side_effect=_block_mcp), redirect_stderr(err_buf):
+            exit_code = mcp_main([])
+
+        self.assertEqual(exit_code, 2)
+        self.assertIn('pip install "mcp>=1.0.0,<2"', err_buf.getvalue())
+
+    def test_mcp_sdk_build_maps_business_failure_to_protocol_error(self) -> None:
+        try:
+            import mcp.types as types
+        except ImportError:
+            self.skipTest("optional mcp SDK is not installed")
+
+        surface = MagicMock()
+        surface.list_tools.return_value = []
+        surface.call_tool.return_value = {"ok": False, "error": "not_found"}
+        server, _ = build_mcp_server(surface)
+
+        async def invoke() -> bool:
+            await server.request_handlers[types.ListToolsRequest](types.ListToolsRequest())
+            response = await server.request_handlers[types.CallToolRequest](
+                types.CallToolRequest(
+                    params=types.CallToolRequestParams(name="missing", arguments={}),
+                )
+            )
+            return bool(response.root.isError)
+
+        self.assertTrue(asyncio.run(invoke()))
+
+    def test_mcp_sdk_build_maps_wrapped_tool_failure_to_protocol_error(self) -> None:
+        try:
+            import mcp.types as types
+        except ImportError:
+            self.skipTest("optional mcp SDK is not installed")
+
+        surface = MagicMock()
+        surface.list_tools.return_value = []
+        surface.call_tool.return_value = {
+            "ok": True,
+            "result": {"error": "No realtime quote available for 600519"},
+        }
+        server, _ = build_mcp_server(surface)
+
+        async def invoke() -> bool:
+            response = await server.request_handlers[types.CallToolRequest](
+                types.CallToolRequest(
+                    params=types.CallToolRequestParams(name="get_realtime_quote", arguments={}),
+                )
+            )
+            return bool(response.root.isError)
+
+        self.assertTrue(asyncio.run(invoke()))
+
+
+if __name__ == "__main__":
+    unittest.main()

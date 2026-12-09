@@ -56,6 +56,17 @@ class MarketLightAlertsTestCase(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "red or yellow"):
             normalize_market_alert_parameters("market_light_status", {"statuses": ["green"]})
 
+    def test_market_light_alert_rejects_jp_kr_targets(self) -> None:
+        for region in ("jp", "kr"):
+            with self.subTest(region=region):
+                with self.assertRaisesRegex(ValueError, "cn, hk, us"):
+                    MarketLightAlert(
+                        target_scope="market",
+                        target=region,
+                        alert_type="market_light_status",
+                        parameters={"statuses": ["red"]},
+                    )
+
     def test_status_unavailable_is_skipped(self) -> None:
         result = evaluate_market_light_alert(
             self._rule("market_light_status", {"statuses": ["red", "yellow"]}),
@@ -87,6 +98,7 @@ class MarketLightAlertsTestCase(unittest.TestCase):
             limit_available=False,
         )
         current = _snapshot(trade_date="2026-03-07", score=55, data_quality="partial", breadth_available=False)
+        current["quote_coverage"] = {"received": 5412, "expected": 5500}
 
         with patch("src.services.market_light_alerts.load_previous_snapshot", return_value=previous):
             result = evaluate_market_light_alert(
@@ -102,6 +114,7 @@ class MarketLightAlertsTestCase(unittest.TestCase):
         self.assertEqual(diagnostics["prev_score"], 75)
         self.assertEqual(diagnostics["prev_trade_date"], "2026-03-06")
         self.assertEqual(diagnostics["missing_dimensions"], ["breadth", "limit"])
+        self.assertEqual(diagnostics["quote_coverage"], {"received": 5412, "expected": 5500})
 
     def test_score_drop_without_previous_snapshot_is_skipped(self) -> None:
         with patch("src.services.market_light_alerts.load_previous_snapshot", return_value=None):

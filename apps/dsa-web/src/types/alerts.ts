@@ -1,3 +1,6 @@
+import type { AnalysisContextPackOverview, MarketPhaseSummary } from './analysis';
+import type { DecisionSignalItem } from './decisionSignals';
+
 export type AlertType =
   | 'price_cross'
   | 'price_change_percent'
@@ -60,6 +63,7 @@ export interface AlertRuleItem {
 }
 
 export interface AlertRuleListResponse {
+  ruleSources?: { legacyConfigured: number; legacyEffective: number } | null;
   items: AlertRuleItem[];
   total: number;
   page: number;
@@ -91,6 +95,7 @@ export interface AlertRuleTestResponse {
   triggeredCount?: number;
   degradedCount?: number;
   skippedCount?: number;
+  failedCount?: number;
   targetResults?: AlertRuleTargetResult[];
 }
 
@@ -117,6 +122,10 @@ export interface AlertTriggerItem {
   triggeredAt?: string | null;
   status: AlertTriggerStatus | string;
   diagnostics?: string | null;
+  marketPhaseSummary?: MarketPhaseSummary | null;
+  analysisContextPackOverview?: AnalysisContextPackOverview | null;
+  analysisVisibilitySource?: string | null;
+  decisionSignalSummary?: Partial<DecisionSignalItem> | null;
 }
 
 export interface AlertTriggerListResponse {

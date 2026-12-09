@@ -11,7 +11,11 @@ export function useHomeDashboardState() {
     useShallow((state) => ({
       query: state.query,
       inputError: state.inputError,
+      inputErrorResolver: state.inputErrorResolver,
+      inputErrorResolvedValue: state.inputErrorResolvedValue,
       duplicateError: state.duplicateError,
+      duplicateErrorResolver: state.duplicateErrorResolver,
+      duplicateErrorResolvedValue: state.duplicateErrorResolvedValue,
       error: state.error,
       isAnalyzing: state.isAnalyzing,
       historyItems: state.historyItems,
@@ -20,6 +24,12 @@ export function useHomeDashboardState() {
       isLoadingHistory: state.isLoadingHistory,
       isLoadingMore: state.isLoadingMore,
       hasMore: state.hasMore,
+      marketReviewHistoryItems: state.marketReviewHistoryItems,
+      selectedMarketReviewHistoryIds: state.selectedMarketReviewHistoryIds,
+      isLoadingMarketReviewHistory: state.isLoadingMarketReviewHistory,
+      isLoadingMoreMarketReviewHistory: state.isLoadingMoreMarketReviewHistory,
+      isDeletingMarketReviewHistory: state.isDeletingMarketReviewHistory,
+      marketReviewHistoryHasMore: state.marketReviewHistoryHasMore,
       selectedReport: state.selectedReport,
       isLoadingReport: state.isLoadingReport,
       isHistoryTrendOpen: state.isHistoryTrendOpen,
@@ -38,11 +48,19 @@ export function useHomeDashboardState() {
       clearError: state.clearError,
       loadInitialHistory: state.loadInitialHistory,
       refreshHistory: state.refreshHistory,
+      refreshHistoryForCompletedTask: state.refreshHistoryForCompletedTask,
       loadMoreHistory: state.loadMoreHistory,
+      loadMarketReviewHistory: state.loadMarketReviewHistory,
+      refreshMarketReviewHistory: state.refreshMarketReviewHistory,
+      loadMoreMarketReviewHistory: state.loadMoreMarketReviewHistory,
       selectHistoryItem: state.selectHistoryItem,
+      cancelPendingReportSelection: state.cancelPendingReportSelection,
       toggleHistorySelection: state.toggleHistorySelection,
       toggleSelectAllVisible: state.toggleSelectAllVisible,
       deleteSelectedHistory: state.deleteSelectedHistory,
+      toggleMarketReviewHistorySelection: state.toggleMarketReviewHistorySelection,
+      toggleSelectAllVisibleMarketReviewHistory: state.toggleSelectAllVisibleMarketReviewHistory,
+      deleteSelectedMarketReviewHistory: state.deleteSelectedMarketReviewHistory,
       submitAnalysis: state.submitAnalysis,
       syncTaskCreated: state.syncTaskCreated,
       syncTaskUpdated: state.syncTaskUpdated,
@@ -55,6 +73,11 @@ export function useHomeDashboardState() {
       closeHistoryTrend: state.closeHistoryTrend,
       setStockHistoryRange: state.setStockHistoryRange,
       loadMoreStockHistory: state.loadMoreStockHistory,
+      stockBarItems: state.stockBarItems,
+      isLoadingStockBar: state.isLoadingStockBar,
+      stockBarRefreshFailed: state.stockBarRefreshFailed,
+      loadStockBar: state.loadStockBar,
+      refreshStockBar: state.refreshStockBar,
     })),
   );
 
@@ -62,10 +85,15 @@ export function useHomeDashboardState() {
     () => new Set(dashboardState.selectedHistoryIds),
     [dashboardState.selectedHistoryIds],
   );
+  const selectedMarketReviewHistoryIds = useMemo(
+    () => new Set(dashboardState.selectedMarketReviewHistoryIds),
+    [dashboardState.selectedMarketReviewHistoryIds],
+  );
 
   return {
     ...dashboardState,
     selectedIds,
+    selectedMarketReviewHistoryIds,
   };
 }
 

@@ -8,16 +8,26 @@ Fixes #1066 – eliminates 45+ redundant HTTP requests per stock in Agent mode.
 """
 from __future__ import annotations
 
+from concurrent.futures import CancelledError
 import contextvars
 import logging
 from datetime import date, datetime, timedelta
-from threading import Lock
-from typing import Any, List, Optional, Tuple
+from threading import Event, Lock
+from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
 
+from src.core.stock_execution_context import (
+    is_current_stock_cancelled,
+    raise_if_stock_cancelled,
+)
+
 logger = logging.getLogger(__name__)
 _CACHE_MIN_RECORDS = 30
+
+
+class HistoryIdentityError(ValueError):
+    """A strict tool identity cannot be preserved by the history read path."""
 
 # ---------------------------------------------------------------------------
 # Frozen target date (ContextVar) – set once per stock in pipeline, read by
@@ -47,6 +57,24 @@ _fetcher_singleton = None
 _fetcher_lock = Lock()
 
 
+class _InFlightHistoryFetch:
+    """Single-flight state for an active network daily-history fetch."""
+
+    __slots__ = ("days", "manager", "event", "df", "source", "cancelled")
+
+    def __init__(self, days: int, manager: Any) -> None:
+        self.days = days
+        self.manager = manager
+        self.event = Event()
+        self.df: Optional[pd.DataFrame] = None
+        self.source: str = "none"
+        self.cancelled: bool = False
+
+
+_inflight_lock = Lock()
+_inflight_fetches: Dict[Tuple[str, date, Any], List[_InFlightHistoryFetch]] = {}
+
+
 def _get_fetcher_manager():
     global _fetcher_singleton
     if _fetcher_singleton is None:
@@ -60,10 +88,21 @@ def _get_fetcher_manager():
 # ---------------------------------------------------------------------------
 # DB-first history loader
 # ---------------------------------------------------------------------------
-def _history_code_candidates(stock_code: str) -> Tuple[List[str], str]:
+def _history_code_candidates(stock_code: str, stock_identity=None) -> Tuple[List[str], str]:
     from data_provider.base import canonical_stock_code, normalize_stock_code
+    from src.services.stock_list_parser import ParseStatus, parse_analysis_target
 
     raw_code = str(stock_code or "").strip()
+    if stock_identity is not None:
+        if raw_code != stock_identity.stock_code:
+            raise HistoryIdentityError("History identity does not match the bound tool code")
+        return [stock_identity.stock_code], stock_identity.stock_code
+    target = parse_analysis_target(raw_code)
+    if target.asset_type == ParseStatus.INDEX:
+        # Explicit index identities keep their canonical bucket (``sh000016``
+        # / ``csi930955``) so index bars never land in the colliding stock
+        # bucket (Story 1.5).
+        return [target.canonical_id], target.canonical_id
     normalized_code = canonical_stock_code(normalize_stock_code(raw_code))
     candidates: List[str] = []
     for candidate in (canonical_stock_code(raw_code), normalized_code):
@@ -103,8 +142,8 @@ def _bar_date(bar: Any) -> date:
     return date.min
 
 
-def _select_best_bars(db, stock_code: str, start: date, end: date) -> Tuple[Optional[str], list]:
-    candidates, normalized_code = _history_code_candidates(stock_code)
+def _select_best_bars(db, stock_code: str, start: date, end: date, stock_identity=None) -> Tuple[Optional[str], list]:
+    candidates, normalized_code = _history_code_candidates(stock_code, stock_identity)
     best_code = None
     best_bars = []
     best_key = None
@@ -127,6 +166,8 @@ def load_history_df(
     stock_code: str,
     days: int = 60,
     target_date: Optional[date] = None,
+    *,
+    min_records: Optional[int] = None,
 ) -> Tuple[Optional[pd.DataFrame], str]:
     """Load K-line history, DB first with DataFetcherManager fallback.
 
@@ -135,6 +176,12 @@ def load_history_df(
     both paths fail.
     """
     from src.storage import get_db
+    from src.agent.tools.execution import get_tool_stock_identity, get_tool_analysis_target
+
+    # Resolve before the cache/provider exception boundaries. A lost strict
+    # binding is not a cache miss and must never enter untyped fallback.
+    identity = get_tool_stock_identity(stock_code)
+    analysis_target = get_tool_analysis_target(stock_code)
 
     # Resolve effective end date
     if target_date is not None:
@@ -145,30 +192,172 @@ def load_history_df(
 
     # Calendar-day buffer: ~1.8x trading days + margin for long holidays
     start = end - timedelta(days=int(days * 1.8) + 10)
+    db_df: Optional[pd.DataFrame] = None
+    db_latest_date = date.min
 
     # --- 1. DB lookup (canonical code, then prefix-stripped fallback) ------
     try:
         db = get_db()
-        _code, bars = _select_best_bars(db, stock_code, start, end)
-        required_records = max(min(days, _CACHE_MIN_RECORDS), 1)
+        _code, bars = _select_best_bars(db, stock_code, start, end, identity)
+        min_threshold = min_records if min_records is not None else _CACHE_MIN_RECORDS
+        required_records = max(min(days, min_threshold), 1)
         latest_date = max((_bar_date(bar) for bar in bars), default=date.min)
+        if bars:
+            db_df = pd.DataFrame([b.to_dict() for b in bars])
+            db_latest_date = latest_date
         if bars and latest_date >= end and len(bars) >= required_records:
-            df = pd.DataFrame([b.to_dict() for b in bars])
             logger.debug(
                 "load_history_df(%s): %d bars from DB (requested %d)",
-                stock_code, len(df), days,
+                stock_code, len(db_df), days,
             )
-            return df, "db_cache"
+            return db_df, "db_cache"
+    except (HistoryIdentityError, CancelledError):
+        raise
     except Exception as e:
         logger.debug("load_history_df(%s): DB read failed: %s", stock_code, e)
 
     # --- 2. Network fallback via singleton DataFetcherManager -------------
+    # Deduplicate concurrent cold-cache fetches (e.g. parallel get_daily_history
+    # + analyze_trend) so the serialized fetcher lock is hit once instead of
+    # queuing a duplicate network round-trip that risks per-tool timeouts.
+    from src.agent.tools.execution import is_tool_cancellation_requested
+
+    _, normalized_code = _history_code_candidates(stock_code, identity)
+    target_scope = (
+        (
+            getattr(analysis_target, "asset_type", None),
+            getattr(analysis_target, "canonical_id", None),
+        )
+        if identity is not None
+        else None
+    )
+    flight_key = (normalized_code, end, target_scope)
+
+    fallback_kwargs = {}
+    if identity is not None:
+        fallback_kwargs["analysis_target"] = analysis_target
+
+    def _run_network_fetch(manager_obj: Any) -> Tuple[Optional[pd.DataFrame], str]:
+        fetched_df, fetched_source = manager_obj.get_daily_data(
+            stock_code,
+            end_date=end.isoformat(),
+            days=days,
+            **fallback_kwargs,
+        )
+        if fetched_df is not None and not fetched_df.empty and "date" in fetched_df.columns:
+            parsed_dates = pd.to_datetime(fetched_df["date"], errors="coerce").dt.date
+            if bool((parsed_dates.notna() & (parsed_dates > end)).any()):
+                fetched_df = fetched_df[
+                    parsed_dates.isna() | (parsed_dates <= end)
+                ].reset_index(drop=True)
+        return fetched_df, fetched_source
+
+    df: Optional[pd.DataFrame] = None
+    source: str = "none"
     try:
+        raise_if_stock_cancelled()
         manager = _get_fetcher_manager()
-        df, source = manager.get_daily_data(stock_code, days=days)
+        while True:
+            raise_if_stock_cancelled()
+            if is_tool_cancellation_requested():
+                break
+
+            leader = False
+            with _inflight_lock:
+                entries = _inflight_fetches.get(flight_key, [])
+                flight = next(
+                    (
+                        item
+                        for item in entries
+                        if item.manager is manager and item.days >= days
+                    ),
+                    None,
+                )
+                if flight is None:
+                    flight = _InFlightHistoryFetch(days=days, manager=manager)
+                    _inflight_fetches.setdefault(flight_key, []).append(flight)
+                    leader = True
+
+            if leader:
+                try:
+                    raise_if_stock_cancelled()
+                    fetched_df, fetched_source = _run_network_fetch(manager)
+                    if is_current_stock_cancelled():
+                        flight.cancelled = True
+                        raise_if_stock_cancelled()
+                    if (
+                        (fetched_df is None or fetched_df.empty)
+                        and is_tool_cancellation_requested()
+                    ):
+                        flight.cancelled = True
+                    else:
+                        flight.df = (
+                            fetched_df.copy(deep=True)
+                            if fetched_df is not None
+                            else None
+                        )
+                        flight.source = fetched_source
+                        df = fetched_df
+                        source = fetched_source
+                except CancelledError:
+                    flight.cancelled = True
+                    raise
+                except Exception as e:
+                    logger.warning(
+                        "load_history_df(%s): DataFetcherManager failed: %s",
+                        stock_code,
+                        e,
+                    )
+                    flight.df = None
+                    flight.source = "none"
+                except BaseException:
+                    flight.cancelled = True
+                    raise
+                finally:
+                    with _inflight_lock:
+                        bucket = _inflight_fetches.get(flight_key)
+                        if bucket is not None:
+                            try:
+                                bucket.remove(flight)
+                            except ValueError:
+                                pass
+                            if not bucket:
+                                _inflight_fetches.pop(flight_key, None)
+                    flight.event.set()
+                break
+
+            # Follower: wait cooperatively for the in-flight leader fetch.
+            while not flight.event.wait(timeout=0.05):
+                raise_if_stock_cancelled()
+                if is_tool_cancellation_requested():
+                    break
+            raise_if_stock_cancelled()
+            if not flight.event.is_set():
+                break
+            if flight.cancelled:
+                continue
+            df = flight.df.copy(deep=True) if flight.df is not None else None
+            source = flight.source
+            break
+
         if df is not None and not df.empty:
-            return df, source
+            fetched_latest_date = date.min
+            if "date" in df.columns:
+                parsed_dates = pd.to_datetime(df["date"], errors="coerce").dt.date
+                valid_dates = parsed_dates.dropna()
+                if not valid_dates.empty:
+                    fetched_latest_date = valid_dates.max()
+            if not df.empty and (
+                db_df is None
+                or (fetched_latest_date, len(df)) >= (db_latest_date, len(db_df))
+            ):
+                return df, source
+    except CancelledError:
+        raise
     except Exception as e:
         logger.warning("load_history_df(%s): DataFetcherManager failed: %s", stock_code, e)
+
+    if db_df is not None and not db_df.empty:
+        return db_df, ("db_cache" if db_latest_date >= end else "db_cache_stale")
 
     return None, "none"

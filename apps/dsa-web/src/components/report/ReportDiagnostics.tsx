@@ -1,7 +1,8 @@
 import type React from 'react';
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { Activity, Check, ChevronDown, Copy } from 'lucide-react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Activity, Check, ChevronDown, Copy, TriangleAlert, Workflow } from 'lucide-react';
 import { historyApi } from '../../api/history';
+import { formatUiText, UI_TEXT } from '../../i18n/uiText';
 import type {
   ReportLanguage,
   RunDiagnosticComponent,
@@ -9,6 +10,7 @@ import type {
   RunDiagnosticStatus,
   RunDiagnosticSummary,
 } from '../../types/analysis';
+import { copyTextToClipboard } from '../../utils/clipboard';
 import { normalizeReportLanguage } from '../../utils/reportLanguage';
 import { Badge, Button, Card, StatusDot } from '../common';
 
@@ -16,6 +18,7 @@ interface ReportDiagnosticsProps {
   recordId?: number;
   summary?: RunDiagnosticSummary;
   language?: ReportLanguage;
+  onOpenRunFlow?: (recordId: number) => void;
 }
 
 type BadgeVariant = NonNullable<React.ComponentProps<typeof Badge>['variant']>;
@@ -33,7 +36,7 @@ const COMPONENT_ORDER = [
 const TEXT = {
   zh: {
     eyebrow: '运行诊断',
-    title: '数据可靠性',
+    title: '运行状态',
     loading: '诊断加载中...',
     unavailable: '运行诊断暂不可用',
     noComponents: '暂无组件诊断',
@@ -41,6 +44,8 @@ const TEXT = {
     advanced: '高级字段',
     copy: '复制排障信息',
     copied: '已复制',
+    copyFailed: '复制失败',
+    scope: '抓取 / LLM / 保存 / 通知链路',
     trace: 'Trace',
     task: 'Task',
     query: 'Query',
@@ -62,7 +67,7 @@ const TEXT = {
   },
   en: {
     eyebrow: 'RUN DIAGNOSTICS',
-    title: 'Data Reliability',
+    title: 'Run Status',
     loading: 'Loading diagnostics...',
     unavailable: 'Diagnostics unavailable',
     noComponents: 'No component diagnostics',
@@ -70,6 +75,8 @@ const TEXT = {
     advanced: 'Advanced Fields',
     copy: 'Copy diagnostics',
     copied: 'Copied',
+    copyFailed: 'Copy failed',
+    scope: 'Fetch / LLM / save / notification path',
     trace: 'Trace',
     task: 'Task',
     query: 'Query',
@@ -87,6 +94,37 @@ const TEXT = {
       unknown: 'Unknown',
       not_configured: 'Not configured',
       skipped: 'Skipped',
+    },
+  },
+  ko: {
+    eyebrow: '실행 진단',
+    title: '실행 상태',
+    loading: '진단 불러오는 중...',
+    unavailable: '실행 진단을 사용할 수 없음',
+    noComponents: '컴포넌트 진단 없음',
+    components: '핵심 경로',
+    advanced: '고급 필드',
+    copy: '진단 정보 복사',
+    copied: '복사됨',
+    copyFailed: '복사 실패',
+    scope: '수집 / LLM / 저장 / 알림 경로',
+    trace: 'Trace',
+    task: 'Task',
+    query: 'Query',
+    trigger: '트리거',
+    overall: {
+      normal: '정상',
+      degraded: '부분 강등',
+      failed: '실패',
+      unknown: '알 수 없음',
+    },
+    component: {
+      ok: '정상',
+      degraded: '최근 실패 후 강등',
+      failed: '실패',
+      unknown: '알 수 없음',
+      not_configured: '미설정',
+      skipped: '건너뜀',
     },
   },
 } as const;
@@ -132,9 +170,11 @@ export const ReportDiagnostics: React.FC<ReportDiagnosticsProps> = ({
   recordId,
   summary,
   language = 'zh',
+  onOpenRunFlow,
 }) => {
   const reportLanguage = normalizeReportLanguage(language);
   const text = TEXT[reportLanguage];
+  const runFlowText = UI_TEXT[reportLanguage === 'ko' ? 'en' : reportLanguage];
   const [fetchState, setFetchState] = useState<{
     recordId?: number;
     summary: RunDiagnosticSummary | null;
@@ -143,8 +183,13 @@ export const ReportDiagnostics: React.FC<ReportDiagnosticsProps> = ({
     summary: null,
     failed: false,
   });
-  const [copied, setCopied] = useState(false);
+  const [copyState, setCopyState] = useState<{ key: string; status: 'idle' | 'copied' | 'failed' }>({
+    key: '',
+    status: 'idle',
+  });
   const resetCopiedTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+  const copyTokenRef = useRef(0);
 
   useEffect(() => {
     if (summary || !recordId) {
@@ -177,10 +222,16 @@ export const ReportDiagnostics: React.FC<ReportDiagnosticsProps> = ({
     };
   }, [recordId, summary]);
 
-  useEffect(() => () => {
-    if (resetCopiedTimerRef.current !== null) {
-      window.clearTimeout(resetCopiedTimerRef.current);
-    }
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      copyTokenRef.current += 1;
+      if (resetCopiedTimerRef.current !== null) {
+        window.clearTimeout(resetCopiedTimerRef.current);
+        resetCopiedTimerRef.current = null;
+      }
+    };
   }, []);
 
   const fetchedForRecord = recordId !== undefined && fetchState.recordId === recordId
@@ -208,6 +259,23 @@ export const ReportDiagnostics: React.FC<ReportDiagnosticsProps> = ({
       copyText: '',
     };
   }, [isLoading, loadFailed, loadedSummary, recordId, summary, text]);
+
+  const copyIdentity = `${recordId ?? ''}\u0000${visibleSummary?.copyText ?? ''}`;
+  const [prevCopyIdentity, setPrevCopyIdentity] = useState(copyIdentity);
+  if (prevCopyIdentity !== copyIdentity) {
+    setPrevCopyIdentity(copyIdentity);
+    setCopyState({ key: copyIdentity, status: 'idle' });
+  }
+
+  // Invalidate prior-content copy attempts synchronously on commit so a delayed
+  // passive effect cannot cancel a click fired right after diagnostics load.
+  useLayoutEffect(() => {
+    copyTokenRef.current += 1;
+    if (resetCopiedTimerRef.current !== null) {
+      window.clearTimeout(resetCopiedTimerRef.current);
+      resetCopiedTimerRef.current = null;
+    }
+  }, [copyIdentity]);
 
   if (!visibleSummary) {
     return null;
@@ -245,24 +313,40 @@ export const ReportDiagnostics: React.FC<ReportDiagnosticsProps> = ({
   );
 
   const copyDiagnostics = async () => {
-    if (!hasCopyText || !navigator.clipboard?.writeText) {
+    if (!hasCopyText) {
       return;
     }
 
-    try {
-      await navigator.clipboard.writeText(visibleSummary.copyText);
-      setCopied(true);
-      if (resetCopiedTimerRef.current !== null) {
-        window.clearTimeout(resetCopiedTimerRef.current);
-      }
-      resetCopiedTimerRef.current = window.setTimeout(() => {
-        setCopied(false);
-        resetCopiedTimerRef.current = null;
-      }, 2000);
-    } catch (err) {
-      console.error('Copy diagnostics failed:', err);
+    const token = ++copyTokenRef.current;
+    const targetIdentity = copyIdentity;
+    const ok = await copyTextToClipboard(visibleSummary.copyText, {
+      shouldFallback: () => mountedRef.current && copyTokenRef.current === token,
+    });
+    if (!mountedRef.current || copyTokenRef.current !== token) {
+      return;
     }
+    setCopyState({ key: targetIdentity, status: ok ? 'copied' : 'failed' });
+    if (!ok) {
+      console.error('Copy diagnostics failed: clipboard unavailable');
+    }
+    if (resetCopiedTimerRef.current !== null) {
+      window.clearTimeout(resetCopiedTimerRef.current);
+    }
+    resetCopiedTimerRef.current = window.setTimeout(() => {
+      resetCopiedTimerRef.current = null;
+      if (!mountedRef.current || copyTokenRef.current !== token) {
+        return;
+      }
+      setCopyState({ key: targetIdentity, status: 'idle' });
+    }, 2000);
   };
+  const copyStatus = copyState.key === copyIdentity ? copyState.status : 'idle';
+  const copyButtonLabel =
+    copyStatus === 'copied'
+      ? text.copied
+      : copyStatus === 'failed'
+        ? text.copyFailed
+        : text.copy;
 
   return (
     <Card variant="bordered" padding="none" className="home-panel-card text-left">
@@ -287,6 +371,9 @@ export const ReportDiagnostics: React.FC<ReportDiagnosticsProps> = ({
               <StatusDot tone={statusStyle.tone} className="h-1.5 w-1.5" />
               {statusLabel}
             </Badge>
+            <span className="hidden home-accent-chip px-2 py-0.5 text-xs text-muted-text md:inline-flex">
+              {text.scope}
+            </span>
             <ChevronDown className="h-4 w-4 text-muted-text transition-transform group-open:rotate-180" aria-hidden="true" />
           </span>
         </summary>
@@ -320,17 +407,36 @@ export const ReportDiagnostics: React.FC<ReportDiagnosticsProps> = ({
                 ) : null}
               </div>
             </div>
-            <Button
-              variant="ghost"
-              size="xsm"
-              disabled={!hasCopyText}
-              onClick={() => void copyDiagnostics()}
-              aria-label={copied ? text.copied : text.copy}
-              className="shrink-0"
-            >
-              {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-              {copied ? text.copied : text.copy}
-            </Button>
+            <div className="flex shrink-0 flex-wrap items-center gap-2">
+              {recordId !== undefined && onOpenRunFlow ? (
+                <Button
+                  variant="ghost"
+                  size="xsm"
+                  onClick={() => onOpenRunFlow(recordId)}
+                  aria-label={formatUiText(runFlowText['runFlow.openHistoryAria'], { recordId })}
+                >
+                  <Workflow className="h-3.5 w-3.5" aria-hidden="true" />
+                  {runFlowText['runFlow.open']}
+                </Button>
+              ) : null}
+              <Button
+                variant="ghost"
+                size="xsm"
+                disabled={!hasCopyText}
+                onClick={() => void copyDiagnostics()}
+                aria-label={copyButtonLabel}
+                className={`shrink-0 ${copyStatus === 'failed' ? 'text-danger' : ''}`}
+              >
+                {copyStatus === 'copied' ? (
+                  <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                ) : copyStatus === 'failed' ? (
+                  <TriangleAlert className="h-3.5 w-3.5" aria-hidden="true" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                {copyButtonLabel}
+              </Button>
+            </div>
           </div>
 
           <div>

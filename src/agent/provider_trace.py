@@ -14,12 +14,15 @@ Final assistant text is intentionally excluded because it is already stored in
 from __future__ import annotations
 
 import json
+import logging
 import math
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from src.llm.generation_params import resolve_litellm_wire_model
 
+
+logger = logging.getLogger(__name__)
 
 PROVIDER_TRACE_RETENTION_LIMIT = 3
 TRACE_PROVIDER_KEY = "_trace_provider"
@@ -96,11 +99,19 @@ def resolved_provider_namespace(
     model_list: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> str:
     """Resolve router aliases before deriving the provider namespace."""
+    return resolved_model_provider_identity(model, model_list)[1]
+
+
+def resolved_model_provider_identity(
+    model: Any,
+    model_list: Optional[Sequence[Dict[str, Any]]] = None,
+) -> Tuple[str, str]:
+    """Resolve router aliases to the LiteLLM wire model and provider namespace."""
     normalized = str(model or "").strip()
     if not normalized:
-        return ""
+        return "", ""
     wire_model = resolve_litellm_wire_model(normalized, list(model_list or []))
-    return provider_namespace(wire_model)
+    return wire_model, provider_namespace(wire_model)
 
 
 def trace_model_matches(
@@ -148,6 +159,7 @@ def extract_provider_trace_turns(
     models: set[str] = set()
     contains_reasoning = False
     contains_tool_calls = False
+    contains_final_reasoning = False
     contains_thinking_blocks = False
     contains_provider_specific_fields = False
 
@@ -171,10 +183,32 @@ def extract_provider_trace_turns(
             protocol_messages.append(strip_trace_metadata(raw_msg))
             continue
 
+        if (
+            role == "assistant"
+            and raw_msg.get("_trace_final_reasoning") is True
+            and raw_msg.get("reasoning_content") is not None
+        ):
+            provider = normalize_model_name(raw_msg.get(TRACE_PROVIDER_KEY))
+            model = normalize_model_name(raw_msg.get(TRACE_MODEL_KEY))
+            if model and (provider == "deepseek" or "deepseek" in model):
+                if provider:
+                    providers.add(provider)
+                models.add(model)
+                contains_reasoning = True
+                contains_final_reasoning = True
+                protocol_messages.append(
+                    {
+                        "role": "assistant",
+                        "final_answer_reasoning": True,
+                        "reasoning_content": raw_msg["reasoning_content"],
+                    }
+                )
+            continue
+
         if role == "tool" and protocol_messages:
             protocol_messages.append(strip_trace_metadata(raw_msg))
 
-    if not protocol_messages or not contains_tool_calls:
+    if not protocol_messages or (not contains_tool_calls and not contains_final_reasoning):
         return [], diagnostics
 
     if len(providers) != 1 or len(models) != 1:
@@ -185,8 +219,8 @@ def extract_provider_trace_turns(
 
     provider = next(iter(providers))
     model = next(iter(models))
-    if provider == "deepseek":
-        must_roundtrip = contains_tool_calls and contains_reasoning
+    if provider == "deepseek" or "deepseek" in model:
+        must_roundtrip = contains_reasoning and (contains_tool_calls or contains_final_reasoning)
     elif provider == "anthropic":
         must_roundtrip = contains_tool_calls and contains_thinking_blocks
     else:
@@ -265,3 +299,87 @@ def _strip_trace_metadata_value(value: Any) -> Any:
     if isinstance(value, list):
         return [_strip_trace_metadata_value(item) for item in value]
     return value
+
+
+def persist_provider_trace_turns(
+    *,
+    session_id: str,
+    run_id: str,
+    messages: Sequence[Dict[str, Any]],
+    baseline_len: int,
+    user_message_id: int,
+    assistant_message_id: int,
+    accepted_turn: Optional[Dict[str, Any]] = None,
+    db_factory=None,
+    log=None,
+) -> None:
+    """Persist the existing LiteLLM provider trace contract for one chat turn."""
+    active_logger = log or logger
+    try:
+        turns, diagnostics = extract_provider_trace_turns(
+            messages,
+            baseline_len=baseline_len,
+            run_id=run_id,
+            anchor_user_message_id=user_message_id,
+            anchor_assistant_message_id=assistant_message_id,
+        )
+    except Exception:
+        active_logger.warning(
+            "Provider trace extraction failed for session %s run %s",
+            session_id,
+            run_id,
+            exc_info=True,
+        )
+        return
+
+    if diagnostics.trace_dropped_reason:
+        active_logger.debug(
+            "Provider trace skipped for session %s run %s: %s",
+            session_id,
+            run_id,
+            diagnostics.trace_dropped_reason,
+        )
+    if not turns:
+        return
+
+    try:
+        if db_factory is None:
+            from src.storage import get_db
+
+            db_factory = get_db
+        db = db_factory()
+    except Exception:
+        active_logger.warning(
+            "Provider trace storage unavailable for session %s run %s",
+            session_id,
+            run_id,
+            exc_info=True,
+        )
+        return
+
+    for turn in turns:
+        try:
+            db.save_agent_provider_turn(
+                session_id=session_id,
+                run_id=run_id,
+                provider=turn.provider,
+                model=turn.model,
+                anchor_user_message_id=user_message_id,
+                anchor_assistant_message_id=assistant_message_id,
+                messages=turn.messages,
+                contains_reasoning=turn.contains_reasoning,
+                contains_tool_calls=turn.contains_tool_calls,
+                contains_thinking_blocks=turn.contains_thinking_blocks,
+                must_roundtrip=turn.must_roundtrip,
+                estimated_tokens=turn.estimated_tokens,
+                **({"accepted_turn": accepted_turn} if accepted_turn is not None else {}),
+            )
+        except Exception:
+            active_logger.warning(
+                "Provider trace persistence failed for session %s run %s provider=%s model=%s",
+                session_id,
+                run_id,
+                turn.provider,
+                turn.model,
+                exc_info=True,
+            )

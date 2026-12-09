@@ -14,6 +14,25 @@ import pandas as pd
 from src.core import trading_calendar
 
 
+def test_trading_dates_preserve_session_labels_with_utc_timezone():
+    sessions = pd.to_datetime(["2024-02-08", "2024-02-19"], utc=True)
+    calendar = SimpleNamespace(sessions_in_range=lambda start, end: sessions)
+    with patch.object(trading_calendar, "_XCALS_AVAILABLE", True), \
+            patch.object(trading_calendar.xcals, "get_calendar", return_value=calendar):
+        result = trading_calendar.get_trading_dates("cn", date(2024, 2, 8), date(2024, 2, 19))
+    assert result.equals(sessions.tz_localize(None))
+
+
+def test_trading_dates_do_not_fail_open_outside_calendar_range():
+    with patch.object(trading_calendar, "_XCALS_AVAILABLE", True), \
+            patch.object(trading_calendar.xcals, "get_calendar", side_effect=ValueError("out of range")):
+        assert trading_calendar.get_trading_dates("cn", date(2000, 1, 1), date(2000, 1, 2)) is None
+
+
+def test_trading_dates_do_not_invent_sessions_for_unknown_market():
+    assert trading_calendar.get_trading_dates("unknown", date(2024, 1, 2), date(2024, 1, 3)) is None
+
+
 class _FakeCalendar:
     def __init__(
         self,
@@ -113,6 +132,112 @@ class _NaiveTimestampCalendar(_FakeCalendar):
 
     def session_close(self, session: pd.Timestamp) -> pd.Timestamp:
         return pd.Timestamp(datetime.combine(session.date(), time(self._close_hour, 0)))
+
+
+class _CloseTimeCalendar(_FakeCalendar):
+    """Calendar with a minute-level close time; _FakeCalendar only models hour close."""
+
+    def __init__(
+        self,
+        *,
+        sessions,
+        close_time: time,
+        tz_name: str,
+        open_time: time = time(9, 30),
+        break_start: Optional[time] = None,
+        break_end: Optional[time] = None,
+    ):
+        super().__init__(
+            sessions=sessions,
+            close_hour=close_time.hour,
+            tz_name=tz_name,
+            open_time=open_time,
+            break_start=break_start,
+            break_end=break_end,
+        )
+        self._close_time = close_time
+
+    def session_close(self, session: pd.Timestamp) -> pd.Timestamp:
+        local_close = datetime.combine(
+            session.date(), self._close_time, tzinfo=ZoneInfo(self._tz_name)
+        )
+        return pd.Timestamp(local_close).tz_convert("UTC")
+
+
+class HistoricalDailyBarDateTestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self.calendar = _FakeCalendar(
+            sessions=[date(2024, 1, 5), date(2024, 1, 8)],
+            close_hour=15,
+            tz_name="Asia/Shanghai",
+        )
+
+    def _resolve(self, target_date: date, phase: Optional[str]) -> Optional[date]:
+        with patch.object(trading_calendar, "_XCALS_AVAILABLE", True), patch.object(
+            trading_calendar,
+            "xcals",
+            _calendar_namespace(self.calendar),
+            create=True,
+        ):
+            return trading_calendar.resolve_historical_daily_bar_date(
+                "cn",
+                target_date,
+                phase,
+            )
+
+    def test_open_session_phase_uses_previous_session(self):
+        for phase in (
+            "premarket",
+            "intraday",
+            "lunch_break",
+            "closing_auction",
+        ):
+            with self.subTest(phase=phase):
+                self.assertEqual(
+                    self._resolve(date(2024, 1, 8), phase),
+                    date(2024, 1, 5),
+                )
+
+    def test_postmarket_uses_current_session(self):
+        self.assertEqual(
+            self._resolve(date(2024, 1, 8), "postmarket"),
+            date(2024, 1, 8),
+        )
+
+    def test_non_session_and_unprovable_phase_fail_closed(self):
+        self.assertEqual(
+            self._resolve(date(2024, 1, 7), "non_trading"),
+            date(2024, 1, 5),
+        )
+        for phase in (None, "unknown", "postmarket"):
+            with self.subTest(phase=phase):
+                self.assertIsNone(self._resolve(date(2024, 1, 7), phase))
+
+
+class NextTradingDateTestCase(unittest.TestCase):
+    def _next(self, calendar, check_date: date) -> Optional[date]:
+        with patch.object(trading_calendar, "_XCALS_AVAILABLE", True), patch.object(
+            trading_calendar,
+            "xcals",
+            _calendar_namespace(calendar),
+            create=True,
+        ):
+            return trading_calendar.get_next_trading_date("cn", check_date)
+
+    def test_skips_holiday_to_next_session(self):
+        calendar = _FakeCalendar(
+            sessions=[date(2024, 9, 30), date(2024, 10, 8)],
+            close_hour=15,
+            tz_name="Asia/Shanghai",
+        )
+        self.assertEqual(self._next(calendar, date(2024, 9, 30)), date(2024, 10, 8))
+
+    def test_returns_none_instead_of_failing_open(self):
+        calendar = _FakeCalendar(sessions=[date(2024, 9, 30)], close_hour=15, tz_name="Asia/Shanghai")
+        self.assertIsNone(self._next(calendar, date(2024, 9, 30)))  # beyond calendar range
+        with patch.object(trading_calendar, "_XCALS_AVAILABLE", False):
+            self.assertIsNone(trading_calendar.get_next_trading_date("cn", date(2024, 9, 30)))
+        self.assertIsNone(trading_calendar.get_next_trading_date("unknown", date(2024, 9, 30)))
 
 
 class EffectiveTradingDateTestCase(unittest.TestCase):
@@ -385,6 +510,84 @@ class InferMarketPhaseTestCase(unittest.TestCase):
             with self.subTest(current_time=current_time):
                 self.assertEqual(self._infer_with_calendar("us", current_time, fake_calendar), expected)
 
+    def test_tw_phase_boundaries_include_five_minute_closing_window(self):
+        # TWSE: continuous 09:00-13:30, no lunch break, 13:25-13:30 closing auction.
+        fake_calendar = _CloseTimeCalendar(
+            sessions=[date(2026, 3, 27)],
+            close_time=time(13, 30),
+            tz_name="Asia/Taipei",
+            open_time=time(9, 0),
+            break_start=None,
+            break_end=None,
+        )
+
+        tz = ZoneInfo("Asia/Taipei")
+        cases = (
+            (datetime(2026, 3, 27, 8, 59, tzinfo=tz), trading_calendar.MarketPhase.PREMARKET),
+            (datetime(2026, 3, 27, 9, 0, tzinfo=tz), trading_calendar.MarketPhase.INTRADAY),
+            (datetime(2026, 3, 27, 13, 24, tzinfo=tz), trading_calendar.MarketPhase.INTRADAY),
+            (datetime(2026, 3, 27, 13, 25, tzinfo=tz), trading_calendar.MarketPhase.CLOSING_AUCTION),
+            (datetime(2026, 3, 27, 13, 29, tzinfo=tz), trading_calendar.MarketPhase.CLOSING_AUCTION),
+            (datetime(2026, 3, 27, 13, 30, tzinfo=tz), trading_calendar.MarketPhase.POSTMARKET),
+        )
+
+        for current_time, expected in cases:
+            with self.subTest(current_time=current_time):
+                self.assertEqual(self._infer_with_calendar("tw", current_time, fake_calendar), expected)
+
+    def test_jp_phase_boundaries_include_lunch_and_five_minute_closing_window(self):
+        # TSE domestic stocks: 09:00-11:30, 12:30-15:30, closing auction 15:25-15:30.
+        fake_calendar = _CloseTimeCalendar(
+            sessions=[date(2026, 3, 27)],
+            close_time=time(15, 30),
+            tz_name="Asia/Tokyo",
+            open_time=time(9, 0),
+            break_start=time(11, 30),
+            break_end=time(12, 30),
+        )
+
+        tz = ZoneInfo("Asia/Tokyo")
+        cases = (
+            (datetime(2026, 3, 27, 8, 59, tzinfo=tz), trading_calendar.MarketPhase.PREMARKET),
+            (datetime(2026, 3, 27, 9, 0, tzinfo=tz), trading_calendar.MarketPhase.INTRADAY),
+            (datetime(2026, 3, 27, 11, 30, tzinfo=tz), trading_calendar.MarketPhase.LUNCH_BREAK),
+            (datetime(2026, 3, 27, 12, 30, tzinfo=tz), trading_calendar.MarketPhase.INTRADAY),
+            (datetime(2026, 3, 27, 15, 24, tzinfo=tz), trading_calendar.MarketPhase.INTRADAY),
+            (datetime(2026, 3, 27, 15, 25, tzinfo=tz), trading_calendar.MarketPhase.CLOSING_AUCTION),
+            (datetime(2026, 3, 27, 15, 29, tzinfo=tz), trading_calendar.MarketPhase.CLOSING_AUCTION),
+            (datetime(2026, 3, 27, 15, 30, tzinfo=tz), trading_calendar.MarketPhase.POSTMARKET),
+        )
+
+        for current_time, expected in cases:
+            with self.subTest(current_time=current_time):
+                self.assertEqual(self._infer_with_calendar("jp", current_time, fake_calendar), expected)
+
+    def test_kr_phase_boundaries_include_ten_minute_closing_window_without_lunch(self):
+        # KRX regular session: 09:00-15:30, closing auction 15:20-15:30.
+        fake_calendar = _CloseTimeCalendar(
+            sessions=[date(2026, 3, 27)],
+            close_time=time(15, 30),
+            tz_name="Asia/Seoul",
+            open_time=time(9, 0),
+            break_start=None,
+            break_end=None,
+        )
+
+        tz = ZoneInfo("Asia/Seoul")
+        cases = (
+            (datetime(2026, 3, 27, 8, 59, tzinfo=tz), trading_calendar.MarketPhase.PREMARKET),
+            (datetime(2026, 3, 27, 9, 0, tzinfo=tz), trading_calendar.MarketPhase.INTRADAY),
+            (datetime(2026, 3, 27, 12, 0, tzinfo=tz), trading_calendar.MarketPhase.INTRADAY),
+            (datetime(2026, 3, 27, 15, 19, tzinfo=tz), trading_calendar.MarketPhase.INTRADAY),
+            (datetime(2026, 3, 27, 15, 20, tzinfo=tz), trading_calendar.MarketPhase.CLOSING_AUCTION),
+            (datetime(2026, 3, 27, 15, 29, tzinfo=tz), trading_calendar.MarketPhase.CLOSING_AUCTION),
+            (datetime(2026, 3, 27, 15, 30, tzinfo=tz), trading_calendar.MarketPhase.POSTMARKET),
+        )
+
+        for current_time, expected in cases:
+            with self.subTest(current_time=current_time):
+                self.assertEqual(self._infer_with_calendar("kr", current_time, fake_calendar), expected)
+
     def test_unknown_market_and_calendar_failures_return_unknown(self):
         current_time = datetime(2026, 3, 27, 10, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
 
@@ -610,6 +813,71 @@ class MarketPhaseContextTestCase(unittest.TestCase):
                     effective_date.isoformat(),
                 )
 
+    def test_manual_analysis_phase_overrides_non_trading_day_without_rewriting_calendar_fields(self):
+        fake_calendar = _FakeCalendar(
+            sessions=[date(2026, 3, 26), date(2026, 3, 27)],
+            close_hour=15,
+            tz_name="Asia/Shanghai",
+            open_time=time(9, 30),
+            break_start=time(11, 30),
+            break_end=time(13, 0),
+        )
+
+        with patch.object(trading_calendar, "_XCALS_AVAILABLE", True), patch.object(
+            trading_calendar,
+            "xcals",
+            _calendar_namespace(fake_calendar),
+            create=True,
+        ):
+            ctx = trading_calendar.build_market_phase_context(
+                market="cn",
+                current_time=datetime(2026, 3, 28, 10, 0, tzinfo=ZoneInfo("Asia/Shanghai")),
+                trigger_source="api",
+                analysis_phase="intraday",
+            )
+
+        payload = ctx.to_dict()
+        self.assertEqual(payload["phase"], "intraday")
+        self.assertEqual(payload["analysis_intent"], "intraday")
+        self.assertEqual(payload["market_local_time"], "2026-03-28T10:00:00+08:00")
+        self.assertEqual(payload["effective_daily_bar_date"], "2026-03-27")
+        self.assertTrue(payload["is_trading_day"])
+        self.assertTrue(payload["is_market_open_now"])
+        self.assertTrue(payload["is_partial_bar"])
+        self.assertIsNone(payload["minutes_to_open"])
+        self.assertIsNone(payload["minutes_to_close"])
+
+    def test_legacy_analysis_intent_alias_can_override_phase(self):
+        fake_calendar = _FakeCalendar(
+            sessions=[date(2026, 3, 26), date(2026, 3, 27)],
+            close_hour=15,
+            tz_name="Asia/Shanghai",
+            open_time=time(9, 30),
+        )
+
+        with patch.object(trading_calendar, "_XCALS_AVAILABLE", True), patch.object(
+            trading_calendar,
+            "xcals",
+            _calendar_namespace(fake_calendar),
+            create=True,
+        ):
+            ctx = trading_calendar.build_market_phase_context(
+                market="cn",
+                current_time=datetime(2026, 3, 27, 10, 0, tzinfo=ZoneInfo("Asia/Shanghai")),
+                analysis_intent="postmarket",
+            )
+
+        self.assertEqual(ctx.phase, trading_calendar.MarketPhase.POSTMARKET)
+        self.assertEqual(ctx.analysis_intent, "postmarket")
+
+    def test_invalid_manual_analysis_phase_raises_value_error(self):
+        with self.assertRaisesRegex(ValueError, "invalid analysis_phase"):
+            trading_calendar.build_market_phase_context(
+                market="cn",
+                current_time=datetime(2026, 3, 27, 10, 0, tzinfo=ZoneInfo("Asia/Shanghai")),
+                analysis_phase="lunch_break",
+            )
+
     def test_unknown_market_uses_null_tristate_flags_and_warning_code(self):
         ctx = trading_calendar.build_market_phase_context(
             market=None,
@@ -658,17 +926,52 @@ class MarketPhaseContextTestCase(unittest.TestCase):
 class ComputeEffectiveRegionTestCase(unittest.TestCase):
     """Regression tests for compute_effective_region subset logic."""
 
-    def test_both_all_open_returns_comma_joined_three(self):
-        result = trading_calendar.compute_effective_region("both", {"cn", "hk", "us"})
-        self.assertEqual(result, "cn,hk,us")
+    def test_get_open_markets_today_fail_open_includes_new_markets(self):
+        with patch.object(trading_calendar, "_XCALS_AVAILABLE", False):
+            self.assertEqual(
+                trading_calendar.get_open_markets_today(),
+                {"cn", "hk", "us", "jp", "kr", "tw", "au"},
+            )
+
+    def test_both_all_open_returns_comma_joined_supported_markets(self):
+        result = trading_calendar.compute_effective_region("both", {"cn", "hk", "us", "jp", "kr"})
+        self.assertEqual(result, "cn,hk,us,jp,kr")
+
+    def test_both_jp_kr_open_returns_comma_joined_two(self):
+        result = trading_calendar.compute_effective_region("both", {"jp", "kr"})
+        self.assertEqual(result, "jp,kr")
 
     def test_both_cn_us_open_returns_comma_joined_two(self):
         result = trading_calendar.compute_effective_region("both", {"cn", "us"})
         self.assertEqual(result, "cn,us")
 
+    def test_comma_list_region_uses_supported_markets_open_today(self):
+        result = trading_calendar.compute_effective_region("cn,jp", {"cn", "jp", "kr"})
+        self.assertEqual(result, "cn,jp")
+
+    def test_comma_list_region_falls_back_to_single_market_when_only_one_open(self):
+        result = trading_calendar.compute_effective_region("cn,jp", {"jp", "kr"})
+        self.assertEqual(result, "jp")
+
+    def test_comma_list_region_ignores_invalid_markets(self):
+        result = trading_calendar.compute_effective_region("cn,xx,kr", {"cn", "kr"})
+        self.assertEqual(result, "cn,kr")
+
     def test_both_cn_hk_open_returns_comma_joined_two(self):
         result = trading_calendar.compute_effective_region("both", {"cn", "hk"})
         self.assertEqual(result, "cn,hk")
+
+    def test_comma_subset_open_returns_commas_ordered_subset(self):
+        result = trading_calendar.compute_effective_region("cn,jp,us", {"cn", "us"})
+        self.assertEqual(result, "cn,us")
+
+    def test_comma_subset_with_invalid_tokens_filters_invalid_and_orders_by_market_list(self):
+        result = trading_calendar.compute_effective_region("us,eu,cn,xx,jp", {"us", "cn"})
+        self.assertEqual(result, "cn,us")
+
+    def test_comma_subset_no_supported_tokens_falls_back_to_cn(self):
+        result = trading_calendar.compute_effective_region("eu,xx", {"cn", "hk"})
+        self.assertEqual(result, "cn")
 
     def test_both_single_market_open_returns_single(self):
         result = trading_calendar.compute_effective_region("both", {"us"})
@@ -680,6 +983,8 @@ class ComputeEffectiveRegionTestCase(unittest.TestCase):
 
     def test_single_region_open(self):
         self.assertEqual(trading_calendar.compute_effective_region("hk", {"cn", "hk", "us"}), "hk")
+        self.assertEqual(trading_calendar.compute_effective_region("jp", {"jp"}), "jp")
+        self.assertEqual(trading_calendar.compute_effective_region("kr", {"kr"}), "kr")
 
     def test_single_region_closed(self):
         self.assertEqual(trading_calendar.compute_effective_region("hk", {"cn", "us"}), "")

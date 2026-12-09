@@ -5,6 +5,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import date, datetime
+import math
 from typing import Any, Dict, List, Optional, Sequence
 
 from src.schemas.analysis_context_pack import (
@@ -20,6 +22,37 @@ from src.schemas.analysis_context_pack import (
 _REALTIME_OVERLAY_WARNING = "intraday_realtime_overlay"
 _REALTIME_FALLBACK_WARNING = "realtime_provider_fallback"
 _FUNDAMENTAL_FAILED_REASON = "fundamental_pipeline_failed"
+_QUALITY_BLOCK_WEIGHTS: Dict[str, int] = {
+    "quote": 25,
+    "daily_bars": 25,
+    "technical": 25,
+    "news": 10,
+    "fundamentals": 10,
+    "chip": 5,
+}
+_STATUS_SCORES: Dict[ContextFieldStatus, int] = {
+    ContextFieldStatus.AVAILABLE: 100,
+    ContextFieldStatus.PARTIAL: 75,
+    ContextFieldStatus.ESTIMATED: 75,
+    ContextFieldStatus.NOT_SUPPORTED: 70,
+    ContextFieldStatus.FALLBACK: 65,
+    ContextFieldStatus.STALE: 50,
+    ContextFieldStatus.MISSING: 35,
+    ContextFieldStatus.FETCH_FAILED: 25,
+}
+_CORE_LIMITATION_STATUSES = {
+    ContextFieldStatus.STALE,
+    ContextFieldStatus.FALLBACK,
+    ContextFieldStatus.MISSING,
+    ContextFieldStatus.FETCH_FAILED,
+    ContextFieldStatus.PARTIAL,
+    ContextFieldStatus.ESTIMATED,
+}
+_AUX_LIMITATION_STATUSES = {
+    ContextFieldStatus.FETCH_FAILED,
+    ContextFieldStatus.FALLBACK,
+    ContextFieldStatus.STALE,
+}
 
 
 @dataclass(frozen=True)
@@ -39,6 +72,7 @@ class PipelineAnalysisArtifacts:
     news_context: Optional[str]
     news_result_count: Optional[int]
     metadata: Dict[str, Any]
+    portfolio_context: Optional[Dict[str, Any]] = None
 
 
 class AnalysisContextBuilder:
@@ -61,6 +95,10 @@ class AnalysisContextBuilder:
         blocks["chip"] = _build_chip_block(artifacts)
         blocks["fundamentals"] = _build_fundamentals_block(artifacts)
         blocks["news"] = _build_news_block(artifacts)
+        portfolio_block = _build_portfolio_block(artifacts)
+        if portfolio_block is not None:
+            blocks["portfolio"] = portfolio_block
+        data_quality = _build_data_quality(blocks, warnings=data_quality_warnings)
 
         return AnalysisContextPack(
             subject=AnalysisSubject(
@@ -70,7 +108,7 @@ class AnalysisContextBuilder:
             ),
             phase=artifacts.phase,
             blocks=blocks,
-            data_quality=DataQuality(warnings=data_quality_warnings),
+            data_quality=data_quality,
             metadata=metadata,
         )
 
@@ -107,11 +145,13 @@ def _build_quote_block(artifacts: PipelineAnalysisArtifacts) -> AnalysisContextB
         "realtime_fallback_from",
         "fallback_from",
     )
+    timestamp = _quote_timestamp(artifacts, quote)
+    is_fallback = fallback_from is not None or source == "fallback"
 
     if _has_explicit_quote_stale_marker(artifacts, quote):
         status = ContextFieldStatus.STALE
         warnings.append("quote_stale")
-    elif source == "fallback":
+    elif is_fallback:
         status = ContextFieldStatus.FALLBACK
         if fallback_from is None:
             warnings.append(_REALTIME_FALLBACK_WARNING)
@@ -121,7 +161,8 @@ def _build_quote_block(artifacts: PipelineAnalysisArtifacts) -> AnalysisContextB
             status=status,
             value=value,
             source=source,
-            fallback_from=fallback_from if status == ContextFieldStatus.FALLBACK else None,
+            timestamp=timestamp,
+            fallback_from=fallback_from if is_fallback else None,
             warnings=list(warnings),
         )
         for key, value in quote.items()
@@ -131,6 +172,7 @@ def _build_quote_block(artifacts: PipelineAnalysisArtifacts) -> AnalysisContextB
         status=status,
         items=items,
         source=source,
+        timestamp=timestamp,
         warnings=warnings,
         metadata=_quote_metadata(artifacts, quote),
     )
@@ -202,8 +244,10 @@ def _build_daily_bars_block(artifacts: PipelineAnalysisArtifacts) -> AnalysisCon
 def _build_technical_block(
     artifacts: PipelineAnalysisArtifacts,
 ) -> tuple[AnalysisContextBlock, List[str]]:
+    from src.stock_analyzer import is_trend_result_populated
+
     trend = _to_dict(artifacts.trend_result)
-    if not trend:
+    if not trend or not is_trend_result_populated(trend):
         return (
             AnalysisContextBlock(
                 status=ContextFieldStatus.MISSING,
@@ -217,7 +261,12 @@ def _build_technical_block(
             [],
         )
 
-    has_realtime_overlay = _has_realtime_overlay(artifacts.enhanced_context)
+    explicit_intraday_overlay = _has_explicit_intraday_overlay(
+        artifacts.enhanced_context
+    )
+    has_realtime_overlay = explicit_intraday_overlay or _has_realtime_overlay(
+        artifacts.enhanced_context
+    )
     warnings = [_REALTIME_OVERLAY_WARNING] if has_realtime_overlay else []
     block_status = (
         ContextFieldStatus.PARTIAL
@@ -244,7 +293,24 @@ def _build_technical_block(
             items=items,
             warnings=warnings,
             metadata={
-                "overlay_source": _realtime_overlay_source(artifacts.enhanced_context)
+                key: value
+                for key, value in {
+                    "overlay_source": _realtime_overlay_source(
+                        artifacts.enhanced_context
+                    ),
+                    "is_partial_bar": _today_metadata_value(
+                        artifacts.enhanced_context, "is_partial_bar", "isPartialBar"
+                    ),
+                    "is_estimated": _today_metadata_value(
+                        artifacts.enhanced_context, "is_estimated", "isEstimated"
+                    ),
+                    "estimated_fields": _today_metadata_value(
+                        artifacts.enhanced_context,
+                        "estimated_fields",
+                        "estimatedFields",
+                    ),
+                }.items()
+                if value is not None
             },
         ),
         warnings,
@@ -314,44 +380,58 @@ def _build_fundamentals_block(artifacts: PipelineAnalysisArtifacts) -> AnalysisC
     coverage = context.get("coverage") if isinstance(context.get("coverage"), dict) else {}
     source_chain = context.get("source_chain") if isinstance(context.get("source_chain"), list) else []
     source = _source_from_chain(source_chain)
+    session_date = _resolve_analysis_session_date(artifacts)
+    upcoming_dividends = _extract_upcoming_dividends(context, reference_date=session_date)
+    warnings = _build_upcoming_dividend_warnings(upcoming_dividends)
     metadata = {
         "status": raw_status or None,
         "coverage": coverage,
         "source_chain": source_chain,
+        "upcoming_dividends": upcoming_dividends,
     }
     metadata = {key: value for key, value in metadata.items() if value not in (None, {}, [])}
 
+    items: Dict[str, AnalysisContextItem] = {
+        "status": AnalysisContextItem(
+            status=status,
+            value=raw_status or None,
+            source=source,
+            missing_reason=missing_reason,
+        ),
+        "coverage": AnalysisContextItem(
+            status=_fundamental_payload_status(status, bool(coverage)),
+            value=coverage or None,
+            source=source,
+            missing_reason=_fundamental_payload_missing_reason(
+                raw_status,
+                bool(coverage),
+                "fundamental_coverage_missing",
+            ),
+        ),
+        "source_chain": AnalysisContextItem(
+            status=_fundamental_payload_status(status, bool(source_chain)),
+            value=source_chain or None,
+            source=source,
+            missing_reason=_fundamental_payload_missing_reason(
+                raw_status,
+                bool(source_chain),
+                "fundamental_source_chain_missing",
+            ),
+        ),
+    }
+    if upcoming_dividends is not None:
+        items["upcoming_dividends"] = AnalysisContextItem(
+            status=ContextFieldStatus.AVAILABLE,
+            value=upcoming_dividends,
+            source=source,
+            warnings=list(warnings),
+        )
+
     return AnalysisContextBlock(
         status=status,
-        items={
-            "status": AnalysisContextItem(
-                status=status,
-                value=raw_status or None,
-                source=source,
-                missing_reason=missing_reason,
-            ),
-            "coverage": AnalysisContextItem(
-                status=_fundamental_payload_status(status, bool(coverage)),
-                value=coverage or None,
-                source=source,
-                missing_reason=_fundamental_payload_missing_reason(
-                    raw_status,
-                    bool(coverage),
-                    "fundamental_coverage_missing",
-                ),
-            ),
-            "source_chain": AnalysisContextItem(
-                status=_fundamental_payload_status(status, bool(source_chain)),
-                value=source_chain or None,
-                source=source,
-                missing_reason=_fundamental_payload_missing_reason(
-                    raw_status,
-                    bool(source_chain),
-                    "fundamental_source_chain_missing",
-                ),
-            ),
-        },
+        items=items,
         source=source,
+        warnings=warnings,
         metadata=metadata,
     )
 
@@ -384,6 +464,122 @@ def _build_news_block(artifacts: PipelineAnalysisArtifacts) -> AnalysisContextBl
         },
         metadata=metadata,
     )
+
+
+def _build_portfolio_block(artifacts: PipelineAnalysisArtifacts) -> Optional[AnalysisContextBlock]:
+    context = _to_dict(artifacts.portfolio_context)
+    if not context:
+        return None
+
+    price_available = context.get("price_available")
+    price_stale = context.get("price_stale")
+    status = ContextFieldStatus.AVAILABLE
+    warnings: List[str] = []
+    if price_available is False:
+        status = ContextFieldStatus.MISSING
+        warnings.append("portfolio_price_unavailable")
+    elif price_stale is True:
+        status = ContextFieldStatus.STALE
+        warnings.append("portfolio_price_stale")
+
+    item_status = status if status != ContextFieldStatus.AVAILABLE else ContextFieldStatus.AVAILABLE
+    exposed_keys = (
+        "account_id",
+        "account_name",
+        "symbol",
+        "market",
+        "currency",
+        "quantity",
+        "avg_cost",
+        "total_cost",
+        "unrealized_pnl_base",
+        "unrealized_pnl_pct",
+        "price_source",
+        "price_provider",
+        "price_date",
+        "price_stale",
+        "price_available",
+        "cost_method",
+    )
+    items = {
+        key: AnalysisContextItem(status=item_status, value=context.get(key))
+        for key in exposed_keys
+        if key in context
+    }
+    if not items:
+        return None
+
+    return AnalysisContextBlock(
+        status=status,
+        items=items,
+        source="portfolio_context",
+        warnings=warnings,
+        metadata={"auxiliary": True, "quality_weighted": False},
+    )
+
+
+def _build_data_quality(
+    blocks: Dict[str, AnalysisContextBlock],
+    *,
+    warnings: List[str],
+) -> DataQuality:
+    block_scores: Dict[str, int] = {}
+    weighted_sum = 0
+    for key, weight in _QUALITY_BLOCK_WEIGHTS.items():
+        status = _quality_block_status(blocks, key)
+        score = _STATUS_SCORES.get(status, _STATUS_SCORES[ContextFieldStatus.MISSING])
+        block_scores[key] = score
+        weighted_sum += score * weight
+
+    overall_score = int(round(weighted_sum / 100))
+    return DataQuality(
+        overall_score=overall_score,
+        level=_quality_level(overall_score),
+        block_scores=block_scores,
+        limitations=_quality_limitations(blocks),
+        warnings=warnings,
+    )
+
+
+def _quality_block_status(
+    blocks: Dict[str, AnalysisContextBlock],
+    key: str,
+) -> ContextFieldStatus:
+    block = blocks.get(key)
+    if block is None:
+        return ContextFieldStatus.MISSING
+    status = block.status
+    if isinstance(status, ContextFieldStatus):
+        return status
+    try:
+        return ContextFieldStatus(str(status))
+    except ValueError:
+        return ContextFieldStatus.MISSING
+
+
+def _quality_level(score: int) -> str:
+    if score >= 85:
+        return "good"
+    if score >= 70:
+        return "usable"
+    if score >= 55:
+        return "limited"
+    return "poor"
+
+
+def _quality_limitations(blocks: Dict[str, AnalysisContextBlock]) -> List[str]:
+    limitations: List[str] = []
+    for key in ("quote", "daily_bars", "technical"):
+        status = _quality_block_status(blocks, key)
+        if status in _CORE_LIMITATION_STATUSES:
+            limitations.append(f"{key}: {status.value}")
+
+    for key in ("news", "fundamentals", "chip"):
+        status = _quality_block_status(blocks, key)
+        if status in _AUX_LIMITATION_STATUSES:
+            limitations.append(f"{key}: {status.value}")
+
+    return limitations[:5]
 
 
 def _to_dict(value: Optional[Any]) -> Dict[str, Any]:
@@ -423,19 +619,63 @@ def _metadata_value(metadata: Dict[str, Any], *keys: str) -> Optional[str]:
     return None
 
 
+def _metadata_iso_datetime_value(metadata: Dict[str, Any], *keys: str) -> Optional[str]:
+    for key in keys:
+        value = (metadata or {}).get(key)
+        if value in (None, ""):
+            continue
+        if isinstance(value, datetime):
+            return value.isoformat()
+        text = str(value).strip()
+        if not text:
+            continue
+        if "T" not in text:
+            continue
+        normalized = text[:-1] + "+00:00" if text.endswith("Z") else text
+        try:
+            datetime.fromisoformat(normalized)
+        except ValueError:
+            continue
+        return text
+    return None
+
+
+def _quote_timestamp(
+    artifacts: PipelineAnalysisArtifacts,
+    quote: Dict[str, Any],
+) -> Optional[str]:
+    return _metadata_iso_datetime_value(
+        quote,
+        "provider_timestamp",
+        "quote_timestamp",
+    ) or _metadata_iso_datetime_value(
+        artifacts.metadata,
+        "provider_timestamp",
+        "quote_timestamp",
+        "realtime_provider_timestamp",
+    ) or _metadata_iso_datetime_value(
+        quote,
+        "fetched_at",
+        "realtime_fetched_at",
+    ) or _metadata_iso_datetime_value(
+        artifacts.metadata,
+        "fetched_at",
+        "realtime_fetched_at",
+    )
+
+
 def _has_explicit_quote_stale_marker(
     artifacts: PipelineAnalysisArtifacts,
     quote: Dict[str, Any],
 ) -> bool:
     metadata = artifacts.metadata or {}
-    for key in (
-        "price_stale",
-        "quote_stale",
-        "quote_stale_seconds",
-        "stale_seconds",
-    ):
+    for key in ("price_stale", "quote_stale", "is_stale"):
         if bool(metadata.get(key)) or bool(quote.get(key)):
             return True
+    if bool(metadata.get("quote_stale_seconds")) or bool(
+        quote.get("quote_stale_seconds")
+    ):
+        return True
     return False
 
 
@@ -448,27 +688,64 @@ def _quote_metadata(
         "price_stale",
         "quote_stale",
         "quote_stale_seconds",
+        "is_stale",
         "stale_seconds",
+        "fetched_at",
+        "provider_timestamp",
+        "fallback_from",
     ):
-        value = (artifacts.metadata or {}).get(key)
-        if value is None:
-            value = quote.get(key)
+        if key in {"fetched_at", "provider_timestamp"}:
+            value = _metadata_iso_datetime_value(artifacts.metadata or {}, key)
+            if value is None:
+                value = _metadata_iso_datetime_value(quote, key)
+        else:
+            value = (artifacts.metadata or {}).get(key)
+            if value is None:
+                value = quote.get(key)
         if value is not None:
             metadata[key] = value
     return metadata
 
 
-def _has_realtime_overlay(enhanced_context: Dict[str, Any]) -> bool:
+def _today_dict(enhanced_context: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     today = (enhanced_context or {}).get("today")
-    if not isinstance(today, dict):
+    return today if isinstance(today, dict) else None
+
+
+def _today_metadata_value(enhanced_context: Dict[str, Any], *keys: str) -> Any:
+    today = _today_dict(enhanced_context)
+    if today is None:
+        return None
+    for key in keys:
+        value = today.get(key)
+        if value is not None:
+            return value
+    return None
+
+
+def _has_explicit_intraday_overlay(enhanced_context: Dict[str, Any]) -> bool:
+    today = _today_dict(enhanced_context)
+    if today is None:
+        return False
+    if bool(today.get("is_partial_bar")) or bool(today.get("isPartialBar")):
+        return True
+    if bool(today.get("is_estimated")) or bool(today.get("isEstimated")):
+        return True
+    estimated_fields = today.get("estimated_fields") or today.get("estimatedFields")
+    return bool(estimated_fields)
+
+
+def _has_realtime_overlay(enhanced_context: Dict[str, Any]) -> bool:
+    today = _today_dict(enhanced_context)
+    if today is None:
         return False
     data_source = today.get("data_source") or today.get("dataSource")
     return isinstance(data_source, str) and data_source.startswith("realtime:")
 
 
 def _realtime_overlay_source(enhanced_context: Dict[str, Any]) -> Optional[str]:
-    today = (enhanced_context or {}).get("today")
-    if not isinstance(today, dict):
+    today = _today_dict(enhanced_context)
+    if today is None:
         return None
     value = today.get("data_source") or today.get("dataSource")
     return value if isinstance(value, str) and value else None
@@ -481,6 +758,8 @@ def _fundamental_status(status: str) -> ContextFieldStatus:
         return ContextFieldStatus.NOT_SUPPORTED
     if status == "partial":
         return ContextFieldStatus.PARTIAL
+    if status == "failed":
+        return ContextFieldStatus.FETCH_FAILED
     return ContextFieldStatus.MISSING
 
 
@@ -490,8 +769,11 @@ def _fundamental_payload_status(
 ) -> ContextFieldStatus:
     if has_payload:
         return block_status
-    if block_status == ContextFieldStatus.NOT_SUPPORTED:
-        return ContextFieldStatus.NOT_SUPPORTED
+    if block_status in {
+        ContextFieldStatus.NOT_SUPPORTED,
+        ContextFieldStatus.FETCH_FAILED,
+    }:
+        return block_status
     return ContextFieldStatus.MISSING
 
 
@@ -516,3 +798,163 @@ def _source_from_chain(source_chain: Any) -> Optional[str]:
     if isinstance(first, dict):
         return _source_text(first.get("provider") or first.get("source"))
     return _source_text(first)
+
+
+def _parse_iso_date(value: Any) -> Optional[date]:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if isinstance(value, str) and len(value.strip()) >= 10:
+        try:
+            return date.fromisoformat(value.strip()[:10])
+        except ValueError:
+            return None
+    return None
+
+
+def _resolve_analysis_session_date(artifacts: PipelineAnalysisArtifacts) -> Optional[date]:
+    phase = artifacts.phase if isinstance(artifacts.phase, Mapping) else {}
+    for candidate in (
+        phase.get("session_date"),
+        (artifacts.base_context or {}).get("date") if isinstance(artifacts.base_context, Mapping) else None,
+    ):
+        parsed = _parse_iso_date(candidate)
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def _extract_upcoming_dividends(
+    context: Dict[str, Any],
+    *,
+    reference_date: Optional[date] = None,
+) -> Optional[Dict[str, Any]]:
+    earnings_block = context.get("earnings")
+    if not isinstance(earnings_block, Mapping):
+        return None
+    earnings_data = (
+        earnings_block.get("data")
+        if isinstance(earnings_block.get("data"), Mapping)
+        else earnings_block
+    )
+    dividend = earnings_data.get("dividend")
+    if not isinstance(dividend, Mapping):
+        return None
+
+    dividend_as_of = _parse_iso_date(dividend.get("as_of"))
+    realign_to_ref = (
+        reference_date is not None
+        and dividend_as_of is not None
+        and reference_date > dividend_as_of
+    )
+
+    raw_upcoming = dividend.get("upcoming_events")
+    upcoming_events: List[Dict[str, Any]] = []
+    if isinstance(raw_upcoming, list):
+        for item in raw_upcoming[:5]:
+            if not isinstance(item, Mapping):
+                continue
+            cleaned_item: Dict[str, Any] = {}
+            for date_key in ("event_date", "ex_dividend_date", "record_date", "announcement_date"):
+                raw_date = item.get(date_key)
+                if isinstance(raw_date, str) and raw_date.strip():
+                    cleaned_item[date_key] = raw_date.strip()[:10]
+            cash = item.get("cash_dividend_per_share")
+            if (
+                not isinstance(cash, bool)
+                and isinstance(cash, (int, float))
+                and math.isfinite(float(cash))
+                and float(cash) > 0
+            ):
+                cleaned_item["cash_dividend_per_share"] = round(float(cash), 6)
+            for days_key in ("days_until_ex_dividend", "days_until_event"):
+                raw_days = item.get(days_key)
+                if not isinstance(raw_days, bool) and isinstance(raw_days, int) and raw_days >= 0:
+                    cleaned_item[days_key] = raw_days
+            if realign_to_ref and reference_date is not None:
+                ev_date = _parse_iso_date(
+                    cleaned_item.get("ex_dividend_date") or cleaned_item.get("event_date")
+                )
+                if ev_date is None or ev_date <= reference_date:
+                    continue
+                ex_date = _parse_iso_date(cleaned_item.get("ex_dividend_date"))
+                cleaned_item["days_until_event"] = (ev_date - reference_date).days
+                if ex_date is not None and ex_date > reference_date:
+                    cleaned_item["days_until_ex_dividend"] = (ex_date - reference_date).days
+                else:
+                    cleaned_item.pop("days_until_ex_dividend", None)
+            if cleaned_item:
+                upcoming_events.append(cleaned_item)
+
+    raw_next_ex = dividend.get("next_ex_dividend_date")
+    next_ex_date = (
+        raw_next_ex.strip()[:10]
+        if isinstance(raw_next_ex, str) and raw_next_ex.strip()
+        else None
+    )
+    raw_days_until = dividend.get("days_until_ex_dividend")
+    days_until_ex = (
+        raw_days_until
+        if not isinstance(raw_days_until, bool) and isinstance(raw_days_until, int) and raw_days_until >= 0
+        else None
+    )
+    raw_next_cash = dividend.get("next_cash_dividend_per_share")
+    next_cash = (
+        round(float(raw_next_cash), 6)
+        if not isinstance(raw_next_cash, bool)
+        and isinstance(raw_next_cash, (int, float))
+        and math.isfinite(float(raw_next_cash))
+        and float(raw_next_cash) > 0
+        else None
+    )
+
+    if realign_to_ref and reference_date is not None:
+        next_ex_item = next(
+            (item for item in upcoming_events if item.get("ex_dividend_date")),
+            None,
+        )
+        if next_ex_item is not None:
+            next_ex_date = next_ex_item["ex_dividend_date"]
+            days_until_ex = next_ex_item.get("days_until_ex_dividend")
+            next_cash = next_ex_item.get("cash_dividend_per_share", next_cash)
+        elif next_ex_date is not None:
+            parsed_next_ex = _parse_iso_date(next_ex_date)
+            if parsed_next_ex is None or parsed_next_ex <= reference_date:
+                next_ex_date = None
+                days_until_ex = None
+            else:
+                days_until_ex = (parsed_next_ex - reference_date).days
+        else:
+            days_until_ex = None
+
+    if not upcoming_events and not next_ex_date:
+        return None
+
+    summary: Dict[str, Any] = {
+        "next_ex_dividend_date": next_ex_date,
+        "days_until_ex_dividend": days_until_ex,
+        "upcoming_events": upcoming_events,
+    }
+    if next_cash is not None:
+        summary["next_cash_dividend_per_share"] = next_cash
+    return summary
+
+
+def _build_upcoming_dividend_warnings(
+    upcoming_dividends: Optional[Dict[str, Any]],
+) -> List[str]:
+    if not upcoming_dividends:
+        return []
+    next_ex = upcoming_dividends.get("next_ex_dividend_date")
+    days = upcoming_dividends.get("days_until_ex_dividend")
+    if isinstance(next_ex, str) and next_ex:
+        if isinstance(days, int) and days >= 0:
+            return [f"upcoming_ex_dividend:{next_ex}(T+{days}d)"]
+        return [f"upcoming_ex_dividend:{next_ex}"]
+    upcoming_events = upcoming_dividends.get("upcoming_events")
+    if isinstance(upcoming_events, list) and upcoming_events:
+        first_date = upcoming_events[0].get("event_date")
+        if isinstance(first_date, str) and first_date:
+            return [f"upcoming_dividend:{first_date}"]
+    return ["upcoming_dividend"]
