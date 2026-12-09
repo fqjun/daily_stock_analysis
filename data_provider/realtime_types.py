@@ -59,15 +59,10 @@ def safe_float(val: Any, default: Optional[float] = None) -> Optional[float]:
                 return default
         
         # 处理 pandas/numpy NaN
-        # 使用 math.isnan 而不是 pd.isna，避免强制依赖 pandas
+        # 使用 math.isfinite 拒绝 NaN 和无穷值，避免强制依赖 pandas
         import math
-        try:
-            if math.isnan(float(val)):
-                return default
-        except (ValueError, TypeError):
-            pass
-        
-        return float(val)
+        number = float(val)
+        return number if math.isfinite(number) else default
     except (ValueError, TypeError):
         return default
 
@@ -162,6 +157,12 @@ class UnifiedRealtimeQuote:
     change_60d: Optional[float] = None      # 60日涨跌幅(%)
     high_52w: Optional[float] = None        # 52周最高
     low_52w: Optional[float] = None         # 52周最低
+    trade_date: Optional[str] = None
+    as_of: Optional[str] = None
+    data_mode: Optional[str] = None
+    volume_unit: Optional[str] = None
+    amount_unit: Optional[str] = None
+    provenance: Optional[Dict[str, Any]] = None
     
     quote_type: Optional[str] = None       # Provider instrument type (EQUITY/ETF), never inferred from name
 
@@ -180,7 +181,8 @@ class UnifiedRealtimeQuote:
             'volume_ratio', 'turnover_rate', 'amplitude',
             'open_price', 'high', 'low', 'pre_close',
             'pe_ratio', 'pb_ratio', 'total_mv', 'circ_mv',
-            'change_60d', 'high_52w', 'low_52w'
+            'change_60d', 'high_52w', 'low_52w', 'trade_date', 'as_of',
+            'data_mode', 'volume_unit', 'amount_unit', 'provenance',
         ]
         for f in optional_fields:
             val = getattr(self, f, None)

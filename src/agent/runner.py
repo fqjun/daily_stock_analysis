@@ -190,51 +190,38 @@ def sanitize_non_finite_floats(value: Any) -> Any:
 
 
 def parse_dashboard_json(content: str) -> Optional[Dict[str, Any]]:
-    """Extract and parse a Decision Dashboard JSON from agent text.
-
-    Tries multiple strategies:
-    1. Markdown code blocks (```json ... ```)
-    2. Raw JSON parse
-    3. ``json_repair`` library
-    4. Brace-delimited substring
-    """
+    """Extract valid dashboard JSON from a fenced block, the response, or a substring."""
     if not isinstance(content, str) or not content:
         return None
 
-    from json_repair import repair_json
+    def parse_candidate(candidate: str) -> Optional[Dict[str, Any]]:
+        try:
+            payload = json.loads(candidate)
+        except (ValueError, RecursionError):
+            return None
+        return _finalize_dashboard_payload(payload) if isinstance(payload, dict) else None
 
     # Strategy 1: markdown code blocks
     json_blocks = re.findall(r"```(?:json)?\s*\n?(.*?)\n?```", content, re.DOTALL)
     if json_blocks:
         for block in json_blocks:
-            parsed = _try_parse_json(block)
+            parsed = parse_candidate(block)
             if parsed is not None:
-                return _finalize_dashboard_payload(parsed)
-            parsed = _try_repair_json(block, repair_json)
-            if parsed is not None:
-                return _finalize_dashboard_payload(parsed)
+                return parsed
 
     # Strategy 2: raw parse
-    parsed = _try_parse_json(content)
+    parsed = parse_candidate(content)
     if parsed is not None:
-        return _finalize_dashboard_payload(parsed)
+        return parsed
 
-    # Strategy 3: json_repair on full content
-    parsed = _try_repair_json(content, repair_json)
-    if parsed is not None:
-        return _finalize_dashboard_payload(parsed)
-
-    # Strategy 4: brace-delimited
+    # Strategy 3: a valid JSON object surrounded by explanatory text.
     brace_start = content.find("{")
     brace_end = content.rfind("}")
     if brace_start >= 0 and brace_end > brace_start:
         candidate = content[brace_start : brace_end + 1]
-        parsed = _try_parse_json(candidate)
+        parsed = parse_candidate(candidate)
         if parsed is not None:
-            return _finalize_dashboard_payload(parsed)
-        parsed = _try_repair_json(candidate, repair_json)
-        if parsed is not None:
-            return _finalize_dashboard_payload(parsed)
+            return parsed
 
     logger.warning("Failed to parse dashboard JSON from agent response")
     return None
@@ -359,7 +346,7 @@ def try_parse_json(text: str) -> Optional[Dict[str, Any]]:
     return None
 
 
-# Keep private alias used internally by parse_dashboard_json
+# Keep the private alias for existing callers of the general parser.
 _try_parse_json = try_parse_json
 
 

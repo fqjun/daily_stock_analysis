@@ -284,6 +284,10 @@ Agent 有三层需要分开记录的数据面。`src/core/pipeline.py` 的 Agent
 
 Agent 工具还会独立调用 `get_realtime_quote`、`get_daily_history`、`get_chip_distribution`、`get_analysis_context`、`get_stock_info` 等工具，容易与普通分析前置获取产生重复请求。当前 pack 生成只在 Agent 历史预取后复用 `storage.get_analysis_context()` 的日线可用性状态，不复用或暴露完整工具级 pack cache；P5 再决定是否做更深的数据质量评分与工具缓存复用。
 
+`get_capital_flow` 是独立的 Agent 工具。其个股金额单位为 `CNY`。`main_net_inflow` 对应响应最后一个交易日，`data_mode=historical` 标明日度序列。`trade_date` 与日期精度的 `as_of` 来自有效载荷。`market`、`market_code`、`security_code`、`source` 及 `source_url` 用于核对证券和来源。行业排名独立展示，个股时间不适用于行业排名。
+
+工具保留 `inflow_5d`、`inflow_10d` 并增加 `inflow_20d`。`window_status` 说明每个窗口是否完整，缺少净额、交易日、足量记录或可靠交易日历时，对应窗口金额为 `null`。`stock_flow_status` 与 `sector_flow_status` 保留各自状态。原有综合 `status` 仍表示区块整体结果。支持的证券可以返回 `no_data`，`not_supported` 表示证券类型不适用。上游明确标为 `stale` 的数据保留原日期和状态。
+
 ### 告警
 
 告警链路在 `src/services/alert_worker.py` 中评估规则、记录触发历史并分发通知，具体字段语义见 [实时告警中心](alerts.md)。告警状态如 `triggered`、`skipped`、`degraded`、`failed` 是规则评估或记录状态，不能直接写入字段质量枚举。

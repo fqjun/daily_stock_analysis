@@ -25,7 +25,6 @@ from typing import List, Dict, Any, Optional, Tuple
 from itertools import cycle
 from urllib.parse import parse_qsl, unquote, urlparse
 import requests
-from newspaper import Article, Config
 from tenacity import (
     retry,
     stop_after_attempt,
@@ -208,6 +207,8 @@ def fetch_url_content(url: str, timeout: int = 5) -> str:
     获取 URL 网页正文内容 (使用 newspaper3k)
     """
     try:
+        from newspaper import Article, Config
+
         # 配置 newspaper3k
         config = Config()
         config.browser_user_agent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'
@@ -4759,6 +4760,25 @@ class SearchService:
         target_per_dimension = 3
         provider_max_results = self._provider_request_size(target_per_dimension)
 
+        from data_provider import official_disclosures
+
+        issuer = official_disclosures.issuer_source(stock_code) if max_searches > 0 and not is_index_etf else None
+        if issuer is not None:
+            issuer_code, exchange, fetch = issuer
+            query = f"{stock_name} {issuer_code} {exchange}公告"
+            try:
+                entries = fetch(issuer_code, days=search_days, limit=target_per_dimension)
+                results["announcements"] = SearchResponse(query, [
+                    SearchResult(entry.title, f"{exchange}披露公告 PDF", entry.url,
+                                 exchange, entry.published_on.isoformat())
+                    for entry in entries
+                ], exchange)
+            except official_disclosures.DisclosureError as exc:
+                results["announcements"] = SearchResponse(
+                    query, [], exchange, success=False, error_message=f"{exc.status}: {exc}",
+                )
+            search_count += 1
+
         logger.info(
             (
                 "Starting multi-dimensional intel search: %s(%s), window: last %s day(s) "
@@ -4780,6 +4800,8 @@ class SearchService:
             if search_count >= max_searches:
                 break
             raise_if_stock_cancelled()
+            if dim['name'] in results:
+                continue
             
             # 选择搜索引擎（轮流使用）
             available_providers = [p for p in self._providers if p.is_available]
@@ -4936,6 +4958,8 @@ class SearchService:
                     # 如果摘要太短，可能信息量不足
                     snippet = r.snippet[:150] if len(r.snippet) > 20 else r.snippet
                     lines.append(f"     {snippet}...")
+                    if dim_name == "announcements":
+                        lines.append(f"     {r.url}")
                     if r.relevance_category or r.relevance_reasons:
                         relevance_parts = []
                         if r.relevance_category:
@@ -4945,6 +4969,8 @@ class SearchService:
                         if r.relevance_reasons:
                             relevance_parts.append(f"依据: {'；'.join(r.relevance_reasons[:3])}")
                         lines.append(f"     关联度: {'; '.join(relevance_parts)}")
+            elif resp.error_message and dim_name == "announcements":
+                lines.append(f"  官方公告取数未完成（{resp.error_message}）")
             else:
                 lines.append("  未找到相关信息")
         

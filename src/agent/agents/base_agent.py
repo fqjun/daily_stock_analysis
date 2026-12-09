@@ -17,6 +17,7 @@ import time
 from abc import ABC, abstractmethod
 from typing import Any, Callable, Dict, List, Optional
 
+from src.agent.data_evidence import EVIDENCE_KEY, collect_market_data_evidence
 from src.agent.llm_adapter import LLMToolAdapter
 from src.agent.memory import AgentMemory
 from src.agent.protocols import (
@@ -134,6 +135,7 @@ class BaseAgent(ABC):
     # Subclass overrides
     agent_name: str = "base"
     tool_names: Optional[List[str]] = None  # None → all tools available
+    optional_tool_names: tuple[str, ...] = ()
     max_steps: int = 6
 
     def __init__(
@@ -262,6 +264,8 @@ class BaseAgent(ABC):
             result.meta["tool_calls_log"] = loop_result.tool_calls_log
             failure_reason = getattr(loop_result, "failure_reason", None)
             result.failure_reason = failure_reason
+            if evidence := collect_market_data_evidence(loop_result.messages):
+                result.meta[EVIDENCE_KEY] = evidence
 
             if not loop_result.success:
                 result.status = StageStatus.FAILED
@@ -416,6 +420,9 @@ class BaseAgent(ABC):
                 filtered.register(tool_def)
             else:
                 logger.warning("[%s] requested tool '%s' not found in registry", self.agent_name, name)
+        for name in self.optional_tool_names:
+            if tool_def := self.tool_registry.get(name):
+                filtered.register(tool_def)
         return filtered
 
     def _build_memory_context(self, ctx: AgentContext) -> str:

@@ -8,6 +8,7 @@ import { ReportDiagnostics } from './ReportDiagnostics';
 import { AnalysisContextSummary } from './AnalysisContextSummary';
 import { MarketReviewReportView } from './MarketReviewReportView';
 import { StrategyConsensusStrip } from './StrategyConsensusStrip';
+import { MarketDataEvidencePanel } from './MarketDataEvidencePanel';
 import { getReportText, normalizeReportLanguage } from '../../utils/reportLanguage';
 
 interface ReportSummaryProps {
@@ -91,6 +92,8 @@ export const ReportSummary: React.FC<ReportSummaryProps> = ({
         overview={details?.analysisContextPackOverview}
         language={reportLanguage}
       />
+
+      <MarketDataEvidencePanel entries={details?.marketDataEvidence} language={reportLanguage} />
 
       {/* 运行诊断摘要 */}
       <ReportDiagnostics

@@ -7,6 +7,7 @@ import logging
 from datetime import datetime
 from typing import Any, Dict, Optional, Tuple
 
+from src.agent.data_evidence import EVIDENCE_KEY, public_market_data_evidence
 from src.analysis_context_pack_overview import (
     extract_analysis_context_pack_overview,
     sanitize_context_snapshot_for_api,
@@ -40,6 +41,18 @@ def display_stock_code_from_index(stock_code: Any) -> str:
     if not code:
         return code
     return resolve_index_stock_code(code) or code
+
+
+def strip_raw_market_data_evidence(payload: Any) -> Any:
+    """Keep internal tool rows out of raw report data without mutating storage."""
+    if not isinstance(payload, dict):
+        return payload
+    dashboard = payload.get("dashboard")
+    if isinstance(dashboard, dict) and EVIDENCE_KEY in dashboard:
+        payload = {**payload, "dashboard": {key: value for key, value in dashboard.items() if key != EVIDENCE_KEY}}
+    if EVIDENCE_KEY in payload:
+        return {key: value for key, value in payload.items() if key != EVIDENCE_KEY}
+    return payload
 
 
 def display_market_phase_summary(stock_code: Any, context_snapshot: Any) -> Any:
@@ -354,6 +367,11 @@ def build_analysis_report_payload(
         if not raw_result_data and isinstance(details_data, dict):
             raw_result_data = details_data
 
+    market_data_evidence = (
+        public_market_data_evidence(details_data)
+        or public_market_data_evidence(raw_result_data)
+        or public_market_data_evidence(fallback_raw_result_payload)
+    )
     action_fields = build_action_fields(
         operation_advice=(
             raw_result_data.get("operation_advice")
@@ -442,6 +460,7 @@ def build_analysis_report_payload(
     )
     has_baseline_details = (
         bool(details_data)
+        or bool(market_data_evidence)
         or any(extracted_fundamental.values())
         or has_board_details
         or market_structure is not None
@@ -467,7 +486,7 @@ def build_analysis_report_payload(
         details = {
             "news_content": details_data.get("news_summary") or details_data.get("news_content"),
             "empty_news_disclosure": news_disclosure,
-            "raw_result": _clean_echoed_report_payload_dict(raw_result_data),
+            "raw_result": _clean_echoed_report_payload_dict(strip_raw_market_data_evidence(raw_result_data)),
             "context_snapshot": api_context_snapshot,
             "analysis_context_pack_overview": analysis_context_pack_overview,
             "financial_report": extracted_fundamental.get("financial_report"),
@@ -478,6 +497,8 @@ def build_analysis_report_payload(
             "market_structure": market_structure,
             "strategy_consensus": strategy_consensus,
         }
+        if market_data_evidence:
+            details["market_data_evidence"] = market_data_evidence
     elif strategy_consensus is not None:
         # Summary-only details (review B1): the baseline returned details=None
         # here, so the consensus strip must never widen the payload — expose

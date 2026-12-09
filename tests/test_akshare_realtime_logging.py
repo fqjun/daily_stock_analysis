@@ -47,6 +47,8 @@ def _make_sina_payload() -> str:
 
 def _make_tencent_payload(
     *,
+    code: str = "601006",
+    timestamp: str = "",
     price: str = "5.19",
     volume: str = "1234",
     amount_triplet: str = "",
@@ -57,11 +59,12 @@ def _make_tencent_payload(
 ) -> str:
     fields = ["0"] * 50
     fields[1] = "大秦铁路"
-    fields[2] = "601006"
+    fields[2] = code
     fields[3] = price
     fields[4] = "5.00"
     fields[5] = "5.10"
     fields[6] = volume
+    fields[30] = timestamp
     fields[31] = "0.19"
     fields[32] = "3.80"
     fields[33] = "5.20"
@@ -76,7 +79,7 @@ def _make_tencent_payload(
     fields[45] = total_mv_yi
     fields[46] = "1.20"
     fields[49] = "0.63"
-    return f'v_sh601006="{"~".join(fields)}";'
+    return f'v_sh{code}="{"~".join(fields)}";'
 
 
 @pytest.fixture
@@ -175,6 +178,8 @@ def test_tencent_realtime_volume_keeps_share_unit_when_turnover_matches(monkeypa
         lambda *args, **kwargs: _DummyResponse(
             200,
             _make_tencent_payload(
+                code="688691",
+                timestamp="20261204150000",
                 price="122.70",
                 volume="10931723",
                 amount_triplet="122.70/10931723/1327404280",
@@ -191,6 +196,8 @@ def test_tencent_realtime_volume_keeps_share_unit_when_turnover_matches(monkeypa
     assert quote is not None
     assert quote.volume == 10931723
     assert quote.amount == 1327404280
+    assert quote.as_of == "2026-12-04T15:00:00+08:00"
+    assert quote.trade_date == "2026-12-04"
 
 
 def test_tencent_realtime_volume_falls_back_to_legacy_hand_unit_when_not_cross_checkable(
@@ -214,6 +221,15 @@ def test_tencent_realtime_volume_falls_back_to_legacy_hand_unit_when_not_cross_c
 
     assert quote is not None
     assert quote.volume == 123400
+
+
+def test_tencent_quote_with_wrong_security_is_rejected(monkeypatch, akshare_fetcher):
+    breaker = _DummyCircuitBreaker()
+    monkeypatch.setattr("data_provider.akshare_fetcher.get_realtime_circuit_breaker", lambda: breaker)
+    monkeypatch.setattr("data_provider.akshare_fetcher.requests.get",
+                        lambda *args, **kwargs: _DummyResponse(200, _make_tencent_payload(code="601006")))
+    assert akshare_fetcher._get_stock_realtime_quote_tencent("688691") is None
+    assert not breaker.successes
 
 
 def test_hot_stocks_uses_eastmoney_hot_ranking_when_available(monkeypatch, akshare_fetcher):

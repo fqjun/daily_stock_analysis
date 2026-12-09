@@ -318,6 +318,9 @@ class TestTencentEfinanceVolumeNormalization(unittest.TestCase):
                 context, quote, None, self.trend, fundamental_context={}, market_phase_context=phase,
             )
             quote.provider_timestamp = None
+            quote.quote_date = None
+            quote.trade_date = None
+            quote.as_of = None
             without_date = self.pipeline._enhance_context(
                 context, quote, None, self.trend, fundamental_context={}, market_phase_context=phase,
             )

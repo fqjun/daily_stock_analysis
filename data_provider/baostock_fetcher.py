@@ -25,6 +25,7 @@ import time
 import types
 from concurrent.futures import CancelledError
 from contextlib import contextmanager
+from datetime import date, datetime, timedelta, timezone
 from threading import Event, Lock, RLock
 from typing import Callable, Dict, Generator, Optional
 
@@ -671,6 +672,28 @@ class BaostockFetcher(BaseFetcher):
                 # 在这里执行数据查询
         """
         bs = self._get_baostock()
+        from .shared_workspace import shared_cache_for
+
+        configured = next((cache for capability in (
+            "baostock_protection", "baostock_stock_basic", "baostock_qfq_daily",
+            "baostock_valuation_history", "baostock_quarterly", "baostock_history_minute",
+        ) if (cache := shared_cache_for(capability)) is not None), None)
+        if configured is not None:
+            from stock_data_shared.baostock import coordinated_session
+
+            def control(operation):
+                if operation == bs.logout:
+                    io_guard.enter_logout()
+                else:
+                    raise_if_stock_cancelled()
+                return operation()
+
+            with acquire_baostock_session_lock(), baostock_socket_io_guard() as io_guard:
+                with coordinated_session(bs, configured=configured, invoke_control=control) as client:
+                    raise_if_stock_cancelled()
+                    yield client
+                raise_if_stock_cancelled()
+            return
         with acquire_baostock_session_lock():
             with baostock_socket_io_guard() as io_guard:
                 logged_in = False
@@ -796,6 +819,20 @@ class BaostockFetcher(BaseFetcher):
         bs_code = self._convert_stock_code(stock_code)
         
         logger.debug(f"Calling Baostock query_history_k_data_plus({bs_code}, {start_date}, {end_date})")
+        columns = "date,open,high,low,close,volume,amount,pctChg"
+        from .shared_workspace import shared_cache_for
+        configured = shared_cache_for("baostock_qfq_daily")
+        if configured is not None:
+            from stock_data_shared import ShareError
+            from stock_data_shared.baostock import qfq_daily_result, supports_qfq_daily
+            if supports_qfq_daily(bs_code):
+                try:
+                    result = qfq_daily_result(bs_code, start_date, end_date, self._baostock_session, configured)
+                except ShareError as exc:
+                    raise DataFetchError(f"BaoStock 共享前复权日线查询失败: {exc.reason}") from exc
+                frame = pd.DataFrame(result.rows, columns=columns.split(","))
+                frame.attrs["market_data"] = result.provenance()
+                return frame
         
         with self._baostock_session() as bs:
             try:
@@ -907,6 +944,23 @@ class BaostockFetcher(BaseFetcher):
         except DataFetchError:
             return None
 
+        from .shared_workspace import shared_cache_for
+        configured = shared_cache_for("baostock_stock_basic")
+
+        if configured is not None:
+            from stock_data_shared import ShareError
+            from stock_data_shared.baostock import stock_basic_result
+
+            def fetch_rows():
+                with self._baostock_session() as client:
+                    return self._read_security_rows(client.query_stock_basic(code=bs_code))
+
+            try:
+                return stock_basic_result(bs_code, fetch_rows, configured).value["code_name"]
+            except ShareError as exc:
+                logger.warning("Shared BaoStock name lookup failed: %s", exc.reason)
+                return None
+
         # 检查缓存（使用带交易所前缀的 bs_code 键，避免 000001 上证指数与深市平安银行混淆）
         with self._cache_lock:
             if bs_code in self._stock_name_cache:
@@ -952,7 +1006,95 @@ class BaostockFetcher(BaseFetcher):
         
         return None
     
-    def get_stock_list(self) -> Optional[pd.DataFrame]:
+    def get_quarterly_financial_indicators(self, stock_code: str, year: int, quarter: int) -> dict:
+        """Read a specific report period through the opt-in shared workspace."""
+        from .shared_workspace import shared_cache_for
+
+        configured = shared_cache_for("baostock_quarterly")
+        if configured is None:
+            return {"status": "not_enabled", "reason": "baostock_quarterly_disabled"}
+        from stock_data_shared import ShareError
+        from stock_data_shared.baostock import supports_a_share_daily
+        from stock_data_shared.baostock_quarterly import quarterly_indicators
+
+        try:
+            symbol = self._convert_stock_code(stock_code)
+        except DataFetchError:
+            return {"status": "not_supported", "reason": "baostock_quarterly_requires_sh_sz_a_share"}
+        if not supports_a_share_daily(symbol):
+            return {"status": "not_supported", "reason": "baostock_quarterly_requires_sh_sz_a_share"}
+        try:
+            return quarterly_indicators(symbol, year, quarter, self._baostock_session, configured)
+        except ShareError as exc:
+            return {"status": exc.status, "reason": exc.reason, "source": "baostock", "code": symbol,
+                    **exc.provenance()}
+
+
+    def get_valuation_history(self, stock_code: str, start_date: str, end_date: str) -> dict:
+        """Return up to 92 calendar days of history through the shared BaoStock cache."""
+        from .shared_workspace import shared_cache_for
+
+        configured = shared_cache_for("baostock_valuation_history")
+        if configured is None:
+            return {"status": "not_enabled", "reason": "baostock_valuation_history_disabled"}
+        from stock_data_shared import ShareError
+        from stock_data_shared.baostock import supports_a_share_daily, valuation_history_result
+
+        qualified = stock_code.strip().lower()
+        if re.fullmatch(r"[0-9]{6}\.(sh|sz)", qualified):
+            code, market = qualified.split(".")
+            qualified = f"{market}.{code}"
+        if not supports_a_share_daily(qualified):
+            return {"status": "not_supported", "reason": "baostock_valuation_requires_sh_sz_a_share"}
+
+        try:
+            first, last = date.fromisoformat(start_date), date.fromisoformat(end_date)
+        except (TypeError, ValueError):
+            return {"status": "error", "reason": "invalid_valuation_date_window"}
+        china_today = datetime.now(timezone(timedelta(hours=8))).date()
+        if (first.isoformat() != start_date or last.isoformat() != end_date
+                or not 0 <= (last - first).days < 92 or last >= china_today):
+            return {"status": "error", "reason": "invalid_valuation_date_window"}
+
+        identity = {"source": "baostock", "endpoint": "query_history_k_data_plus", "code": qualified,
+                    "market": qualified[:2].upper(), "security_type": "stock",
+                    "start_date": start_date, "end_date": end_date}
+        try:
+            result = valuation_history_result(qualified, start_date, end_date, self._baostock_session, configured)
+        except ShareError as exc:
+            return {**identity, "status": exc.status, "reason": exc.reason, "rows": [], **exc.provenance()}
+
+        numeric_fields = {"close": "close", "pe_ttm": "peTTM", "pb_mrq": "pbMRQ", "ps_ttm": "psTTM",
+                          "pcf_ttm": "pcfNcfTTM", "turn_pct": "turn"}
+        rows = []
+        for raw in result.rows:
+            row = {field: None if raw[key] in (None, "") else float(raw[key])
+                   for field, key in numeric_fields.items()}
+            row.update(date=raw["date"], trading=raw["tradestatus"] == "1",
+                       is_st={"1": True, "0": False}.get(raw["isST"]))
+            rows.append(row)
+        missing = {field: count for field in (*numeric_fields, "is_st")
+                   if (count := sum(row[field] is None for row in rows))}
+        return {**identity, **result.provenance(), "status": "partial" if missing else "ok",
+                "revision": "latest_provider_revision", "rows": rows, "data_start": rows[0]["date"],
+                "record_count": len(rows), "missing_field_counts": missing}
+
+
+    @staticmethod
+    def _read_security_rows(cursor):
+        fields = tuple(cursor.fields) if cursor.error_code == "0" else ()
+        rows = []
+        while cursor.error_code == "0" and cursor.next():
+            values = cursor.get_row_data()
+            if len(values) != len(fields) or len(set(fields)) != len(fields):
+                raise DataFetchError("BaoStock 证券基本资料返回字段不匹配")
+            rows.append(dict(zip(fields, values)))
+        if cursor.error_code != "0":
+            raise DataFetchError("BaoStock 证券基本资料返回错误")
+        return rows
+
+
+    def get_stock_list(self, *, include_market: bool = False) -> Optional[pd.DataFrame]:
         """
         获取股票列表
         
@@ -989,6 +1131,8 @@ class BaostockFetcher(BaseFetcher):
                         
                         # Preserve exchange-qualified codes (e.g. sh.000001 vs sz.000001) for cache keys
                         raw_bs_codes = df['code'].fillna('').astype(str).str.strip().str.lower()
+                        if include_market:
+                            df['qualified_code'] = df['code']
                         df['code'] = raw_bs_codes.apply(
                             lambda x: x.split('.', 1)[1].strip() if '.' in x else x
                         )
@@ -1007,7 +1151,7 @@ class BaostockFetcher(BaseFetcher):
                                     self._stock_name_cache[raw_bs_code] = name_val
                         
                         logger.info(f"Baostock fetched stock list successfully: {len(df)} records")
-                        return df[['code', 'name']]
+                        return df[['code', 'name', 'qualified_code'] if include_market else ['code', 'name']]
                 
         except CancelledError:
             raise

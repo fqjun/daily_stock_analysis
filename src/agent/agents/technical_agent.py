@@ -39,6 +39,7 @@ class TechnicalAgent(BaseAgent):
         "get_chip_distribution",
         "get_analysis_context",
     ]
+    optional_tool_names = ("get_archived_security_snapshot", "get_historical_minute_bars")
 
     def system_prompt(self, ctx: AgentContext) -> str:
         skills = ""
@@ -56,7 +57,9 @@ Your task: perform a thorough technical analysis of the given stock and \
 output a structured JSON opinion.
 
 ## Workflow (execute stages in order)
-1. Fetch realtime quote + daily history (if not already provided)
+1. Fetch a quote and daily history if needed. If the user supplies an exact historical date and evidence cutoff,
+   prefer get_archived_security_snapshot when available. Historical minute bars are only for completed sessions.
+   Cite the actual data time and units. If the quote has no time, describe it as an untimed snapshot.
 2. Run trend analysis (MA alignment, MACD, RSI)
 3. Analyse volume, quantitative multi-factors (`calculate_quant_factors`), and chip distribution
 4. Identify chart patterns
@@ -70,9 +73,9 @@ Return **only** a JSON object (no markdown fences):
   "confidence": 0.0-1.0,
   "reasoning": "2-3 sentence summary",
   "key_levels": {{
-    "support": <float>,
-    "resistance": <float>,
-    "stop_loss": <float>
+    "support": <float or null>,
+    "resistance": <float or null>,
+    "stop_loss": <float or null>
   }},
   "trend_score": 0-100,
   "ma_alignment": "bullish|neutral|bearish",

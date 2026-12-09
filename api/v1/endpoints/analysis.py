@@ -57,6 +57,7 @@ from api.v1.schemas.history import (
 )
 from api.v1.schemas.run_flow import RunFlowSnapshot
 from data_provider.base import canonical_stock_code, normalize_stock_code
+from src.agent.data_evidence import public_market_data_evidence
 from src.data.stock_index_loader import resolve_index_stock_code
 from src.config import Config
 from src.core.market_review_lock import (
@@ -91,6 +92,7 @@ from src.services.report_builder_service import (
     build_analysis_report_payload,
     extract_strategy_consensus,
     load_sync_fundamental_sources,
+    strip_raw_market_data_evidence,
     stringify_report_strategy_value,
 )
 from src.services.run_diagnostics import build_run_diagnostic_summary
@@ -1346,8 +1348,10 @@ def get_analysis_status(task_id: str) -> TaskStatus:
                 stock_code=str(getattr(record, "code", "") or ""),
                 query_id=str(task_id),
             )
+            market_data_evidence = public_market_data_evidence(raw_result)
             has_baseline_details = (
-                any(extracted_fundamental.values())
+                bool(market_data_evidence)
+                or any(extracted_fundamental.values())
                 or has_board_details
                 or market_structure is not None
                 or context_snapshot is not None
@@ -1359,9 +1363,10 @@ def get_analysis_status(task_id: str) -> TaskStatus:
                 details = ReportDetails(
                     news_content=getattr(record, "news_content", None),
                     empty_news_disclosure=news_disclosure,
-                    raw_result=raw_result,
+                    raw_result=strip_raw_market_data_evidence(raw_result),
                     context_snapshot=api_context_snapshot,
                     analysis_context_pack_overview=analysis_context_pack_overview,
+                    market_data_evidence=market_data_evidence or None,
                     financial_report=extracted_fundamental.get("financial_report"),
                     dividend_metrics=extracted_fundamental.get("dividend_metrics"),
                     belong_boards=extracted_boards.get("belong_boards"),

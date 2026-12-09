@@ -954,14 +954,26 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         Returns:
             新闻列表
         """
+        from data_provider import official_disclosures
+        from src.search_service import SearchResult
+
+        all_news = []
+        if self.region == "cn" and official_disclosures.enabled():
+            try:
+                entries = official_disclosures.pboc_updates(days=min(3, self.config.news_max_age_days))
+                all_news.extend(SearchResult(entry.title, "央行官网原文", entry.url,
+                                             "中国人民银行", entry.published_on.isoformat())
+                                for entry in entries)
+            except official_disclosures.DisclosureError as exc:
+                logger.warning("[大盘] 央行官方动态获取未完成 (%s): %s", exc.status, exc)
+
         if not self.search_service:
             logger.warning(
                 "[Market] %s action=search_market_news status=skipped reason=no_search_service",
                 self._log_context(),
             )
-            return []
+            return all_news
         
-        all_news = []
 
         # 按 region 使用不同的新闻搜索词
         search_queries = self.profile.news_queries

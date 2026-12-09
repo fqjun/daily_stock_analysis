@@ -225,12 +225,14 @@ search_stock_news_tool = ToolDefinition(
 
 def _handle_search_comprehensive_intel(stock_code: str, stock_name: str) -> dict:
     """Multi-dimensional intelligence search."""
+    from data_provider.official_disclosures import issuer_enabled
+
     service = _get_search_service()
     query_code, query_name = _resolve_search_subject(stock_code, stock_name)
     canonical_code = _canonical_search_code(stock_code)
     asset_type = _resolve_search_asset_type(stock_code)
 
-    if not service.is_available:
+    if not service.is_available and not issuer_enabled(stock_code):
         return {"error": "No search engine available (no API keys configured)"}
 
     if _stock_run_cancelled():
@@ -283,10 +285,14 @@ def _handle_search_comprehensive_intel(stock_code: str, stock_name: str) -> dict
                         "title": r.title,
                         "snippet": r.snippet,
                         "source": r.source,
+                        "published_date": r.published_date,
+                        "url": r.url,
                     }
                     for r in response.results[:3]  # limit to 3 per dimension to save tokens
                 ],
             }
+        elif response and dim_name == "announcements":
+            dimensions[dim_name] = {"success": False, "provider": response.provider, "error": response.error_message}
 
     if _stock_run_cancelled():
         record_news_evidence(0)

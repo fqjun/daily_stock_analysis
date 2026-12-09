@@ -9,12 +9,14 @@ import time
 import unittest
 from threading import BoundedSemaphore, Event
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
+import requests
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
+from data_provider import a_stock_data_adapter
 from data_provider.base import DataFetcherManager
 from src.analyzer import AnalysisResult, stabilize_decision_with_structure
 
@@ -651,6 +653,58 @@ class TestFundamentalContext(unittest.TestCase):
                 ):
             ctx = manager.get_capital_flow_context("600519", budget_seconds=0.5)
         self.assertEqual(ctx["status"], "not_supported")
+
+    def test_eastmoney_shanghai_etf_and_fund_flow_failures(self) -> None:
+        response = Mock()
+        response.json.return_value = {"rc": 0, "data": {
+            "code": "510300", "market": 1,
+            "klines": ["2026-11-27,1,2,3,4,5,6,0,0,0,0,2,0,0,0"],
+        }}
+        with patch.object(a_stock_data_adapter, "em_get", return_value=response) as fetch:
+            result = a_stock_data_adapter.get_fund_flow("510300.SH")
+        self.assertEqual(fetch.call_args.kwargs["params"]["secid"], "1.510300")
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["data"][0]["main_net"], 1.0)
+
+        response.json.return_value = {"rc": 0, "data": {"klines": []}}
+        with patch.object(a_stock_data_adapter, "em_get", return_value=response):
+            self.assertEqual(a_stock_data_adapter.get_fund_flow("600519")["status"], "no_data")
+        response.json.return_value = {"rc": 100, "data": None}
+        with patch.object(a_stock_data_adapter, "em_get", return_value=response):
+            self.assertEqual(a_stock_data_adapter.get_fund_flow("600519")["status"], "error")
+        with patch.object(a_stock_data_adapter, "em_get", side_effect=requests.ConnectionError("disconnect")):
+            self.assertEqual(a_stock_data_adapter.get_fund_flow("600519")["status"], "error")
+
+    def test_capital_flow_retains_sector_rankings_on_stock_flow_error(self) -> None:
+        manager = DataFetcherManager(fetchers=[_DummyFetcher("StubFetcher", 0)])
+        rankings = {"top": [{"name": "白酒", "net_inflow": 100.0}], "bottom": []}
+        with patch.dict(os.environ, {"STOCK_DATA_SHARED_CAPABILITIES": "eastmoney_protection"}), \
+                patch.object(a_stock_data_adapter, "get_fund_flow", return_value={"status": "error", "error": "disconnect"}), \
+                patch.object(a_stock_data_adapter, "industry_fund_flow", return_value=rankings):
+            ctx = manager.get_capital_flow_context("600519", budget_seconds=1)
+        self.assertEqual(ctx["status"], "partial")
+        self.assertEqual(ctx["data"]["sector_rankings"], rankings)
+        self.assertTrue(any("disconnect" in error for error in ctx["errors"]))
+
+    def test_capital_flow_stops_same_provider_after_explicit_restriction(self) -> None:
+        manager = DataFetcherManager(fetchers=[_DummyFetcher("StubFetcher", 0)])
+        flow = {"status": "error", "error_kind": "restricted",
+                "http_status": 429, "error": "HTTP 429"}
+        with patch.dict(os.environ, {"STOCK_DATA_SHARED_CAPABILITIES": "eastmoney_protection"}), \
+                patch.object(a_stock_data_adapter, "get_fund_flow", return_value=flow) as stock_flow, \
+                patch.object(a_stock_data_adapter, "industry_fund_flow") as industry:
+            ctx = manager.get_capital_flow_context("600519", budget_seconds=1)
+        self.assertEqual(ctx["status"], "failed")
+        stock_flow.assert_called_once()
+        industry.assert_not_called()
+
+    def test_get_belong_boards_falls_back_to_eastmoney_membership(self) -> None:
+        manager = DataFetcherManager(fetchers=[_DummyBoardFetcher("EmptyFetcher", 0)])
+        board = {"f12": "BK0001", "f14": "白酒"}
+        stock = {"f12": "600519", "f100": "白酒", "f102": "-", "f103": "-"}
+        with patch.object(a_stock_data_adapter, "_eastmoney_board_rows", side_effect=[[board], [stock]]):
+            boards = manager.get_belong_boards("600519")
+        self.assertEqual(boards, [{"name": "白酒", "code": "BK0001", "type": "行业"}])
 
     def test_get_belong_boards_from_capability_probe(self) -> None:
         fetcher = _DummyBoardFetcher(

@@ -110,6 +110,43 @@ get_sector_rankings_tool = ToolDefinition(
 )
 
 
+def _handle_get_postclose_market_session(trade_date: str, scope: str = "all") -> dict:
+    from data_provider.shared_workspace import shared_enabled, workspace_module
+
+    if not shared_enabled("tdx_postclose_market"):
+        return {"date": trade_date, "status": "not_enabled", "reason": "tdx_postclose_market_disabled"}
+    try:
+        archive = workspace_module("stock_data_shared.postclose")
+        return archive.postclose_session(trade_date, scope)
+    except (TypeError, ValueError):
+        return {"date": trade_date, "status": "error", "reason": "invalid_postclose_request"}
+    except Exception as exc:
+        logger.warning("Post-close market archive read failed (%s)", type(exc).__name__)
+        return {"date": trade_date, "status": getattr(exc, "status", "error"),
+                "reason": getattr(exc, "reason", "postclose_archive_unavailable")}
+
+
+get_postclose_market_session_tool = ToolDefinition(
+    name="get_postclose_market_session",
+    description=(
+        "Read the locally archived TDX post-close A-share session for an exact trading date in Shanghai, "
+        "Shenzhen and Beijing. Returns gainers, decliners, turnover in CNY, turnover concentration and "
+        "MA20 participation with the underlying sample size. In the all scope, shows the verified turnover "
+        "comparison and modeled limit candidates if available from the same post-close package. "
+        "Use this as historical context and respect missing fields. The package acquisition timestamp "
+        "identifies when the raw package was locally archived. No market data service is called. "
+        "Requires the optional tdx_postclose_market workspace capability."
+    ),
+    parameters=[
+        ToolParameter("trade_date", "string", "Exact archived trading date (YYYY-MM-DD)"),
+        ToolParameter("scope", "string", "A-share scope including ST or excluding ST", enum=["all", "without_st"],
+                      required=False, default="all"),
+    ],
+    handler=_handle_get_postclose_market_session,
+    category="market",
+)
+
+
 ALL_MARKET_TOOLS = [
     get_market_indices_tool,
     get_sector_rankings_tool,

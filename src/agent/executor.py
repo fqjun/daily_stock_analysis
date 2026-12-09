@@ -22,6 +22,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from src.config import get_config
 from src.agent.chat_context import build_agent_chat_context_bundle, build_visible_chat_history
+from src.agent.data_evidence import attach_market_data_evidence, collect_market_data_evidence
 from src.agent.llm_adapter import LLMToolAdapter
 from src.agent.provider_trace import persist_provider_trace_turns
 from src.agent.runner import run_agent_loop, parse_dashboard_json
@@ -124,10 +125,10 @@ LEGACY_DEFAULT_AGENT_SYSTEM_PROMPT = """你是一位专注于趋势交易的{mar
             }}
         }},
         "data_perspective": {{
-            "trend_status": {{"ma_alignment": "", "is_bullish": true, "trend_score": 0}},
-            "price_position": {{"current_price": 0, "ma5": 0, "ma10": 0, "ma20": 0, "bias_ma5": 0, "bias_status": "", "support_level": 0, "resistance_level": 0}},
-            "volume_analysis": {{"volume_ratio": 0, "volume_status": "", "turnover_rate": 0, "volume_meaning": ""}},
-            "chip_structure": {{"profit_ratio": 0, "avg_cost": 0, "concentration": 0, "chip_health": ""}}
+            "trend_status": {{"ma_alignment": "", "is_bullish": null, "trend_score": null}},
+            "price_position": {{"current_price": null, "ma5": null, "ma10": null, "ma20": null, "bias_ma5": null, "bias_status": "", "support_level": null, "resistance_level": null}},
+            "volume_analysis": {{"volume_ratio": null, "volume_status": "", "turnover_rate": null, "volume_meaning": ""}},
+            "chip_structure": {{"profit_ratio": null, "avg_cost": null, "concentration": null, "chip_health": ""}}
         }},
         "intelligence": {{
             "latest_news": "",
@@ -209,7 +210,7 @@ LEGACY_DEFAULT_AGENT_SYSTEM_PROMPT = """你是一位专注于趋势交易的{mar
 
 1. **核心结论先行**：一句话说清该买该卖
 2. **分持仓建议**：空仓者和持仓者给不同建议
-3. **精确狙击点**：必须给出具体价格，不说模糊的话
+3. **有数据依据的狙击点**：依据可用价量数据给出具体价格，依据不足时留空并说明原因
 4. **检查清单可视化**：用 ✅⚠️❌ 明确显示每项检查结果
 5. **风险优先级**：舆情中的风险点要醒目标出
 
@@ -280,10 +281,10 @@ AGENT_SYSTEM_PROMPT = """你是一位{market_role}投资分析 Agent，拥有数
             }}
         }},
         "data_perspective": {{
-            "trend_status": {{"ma_alignment": "", "is_bullish": true, "trend_score": 0}},
-            "price_position": {{"current_price": 0, "ma5": 0, "ma10": 0, "ma20": 0, "bias_ma5": 0, "bias_status": "", "support_level": 0, "resistance_level": 0}},
-            "volume_analysis": {{"volume_ratio": 0, "volume_status": "", "turnover_rate": 0, "volume_meaning": ""}},
-            "chip_structure": {{"profit_ratio": 0, "avg_cost": 0, "concentration": 0, "chip_health": ""}}
+            "trend_status": {{"ma_alignment": "", "is_bullish": null, "trend_score": null}},
+            "price_position": {{"current_price": null, "ma5": null, "ma10": null, "ma20": null, "bias_ma5": null, "bias_status": "", "support_level": null, "resistance_level": null}},
+            "volume_analysis": {{"volume_ratio": null, "volume_status": "", "turnover_rate": null, "volume_meaning": ""}},
+            "chip_structure": {{"profit_ratio": null, "avg_cost": null, "concentration": null, "chip_health": ""}}
         }},
         "intelligence": {{
             "latest_news": "",
@@ -362,7 +363,7 @@ AGENT_SYSTEM_PROMPT = """你是一位{market_role}投资分析 Agent，拥有数
 
 1. **核心结论先行**：一句话说清该买该卖
 2. **分持仓建议**：空仓者和持仓者给不同建议
-3. **精确狙击点**：必须给出具体价格，不说模糊的话
+3. **有数据依据的狙击点**：依据可用价量数据给出具体价格，依据不足时留空并说明原因
 4. **检查清单可视化**：用 ✅⚠️❌ 明确显示每项检查结果
 5. **风险优先级**：舆情中的风险点要醒目标出
 
@@ -826,6 +827,7 @@ def _build_language_section(report_language: str, *, chat_mode: bool = False) ->
 - `decision_type` must remain `buy|hold|sell`.
 - All human-readable JSON values must be written in English.
 - This includes `stock_name`, `trend_prediction`, `operation_advice`, `confidence_level`, all dashboard text, checklist items, and summaries.
+- Keep the provider, data date, units and historical or delayed status when citing a figure. Use null for missing numeric data. Preserve a numeric zero returned by a tool. An untimed quote cannot be cited as current.
 """
     if normalized == "ko":
         return """
@@ -843,6 +845,7 @@ def _build_language_section(report_language: str, *, chat_mode: bool = False) ->
 - 所有 JSON 键名保持不变。
 - `decision_type` 必须保持为 `buy|hold|sell`。
 - 所有面向用户的人类可读文本值必须使用中文。
+- 引用数字时保留实际来源、数据日期、单位及历史或延迟属性。缺失数字使用 null，工具明确提供零时保留零，没有行情时点的快照不得写成当前价。
 """
 
 
@@ -1244,6 +1247,8 @@ class AgentExecutor:
 
         if parse_dashboard and loop_result.success:
             dashboard = parse_dashboard_json(loop_result.content)
+            if dashboard is not None:
+                attach_market_data_evidence(dashboard, collect_market_data_evidence(loop_result.messages))
             return AgentResult(
                 success=dashboard is not None,
                 content=(
@@ -1257,7 +1262,7 @@ class AgentExecutor:
                 total_tokens=loop_result.total_tokens,
                 provider=loop_result.provider,
                 model=model_str,
-                error=None if dashboard else "Failed to parse dashboard JSON from agent response",
+                error=None if dashboard is not None else "Failed to parse dashboard JSON from agent response",
                 messages=loop_result.messages,
             )
 

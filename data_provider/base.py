@@ -16,6 +16,8 @@
 
 import inspect
 import logging
+import re
+from functools import partial
 import random
 import time
 from threading import BoundedSemaphore, Event, RLock, Thread
@@ -37,7 +39,12 @@ from src.data.stock_mapping import STOCK_NAME_MAP, is_meaningful_stock_name, loo
 from src.services.market_symbol_utils import is_suffix_market_symbol
 from src.services.run_diagnostics import record_provider_run, record_provider_run_started
 from src.services.stock_list_parser import AnalysisTarget, ParseStatus, parse_analysis_target
-from .fundamental_adapter import AkshareFundamentalAdapter
+from .request_budget import (
+    ProviderRequestStopped, RequestBudget, check_request_budget, http_restricted,
+    request_budget_exhausted, request_timed_out, restriction_response,
+)
+from .shared_workspace import shared_enabled
+from .fundamental_adapter import AStockDataFundamentalAdapter, AkshareFundamentalAdapter
 from .yfinance_fundamental_adapter import YfinanceFundamentalAdapter
 from .realtime_types import CircuitBreaker
 
@@ -349,6 +356,13 @@ def canonical_stock_code(code: str) -> str:
         'hk00700' -> 'HK00700'
     """
     return (code or "").strip().upper()
+
+
+_DAILY_REQUEST_BUDGET_SECONDS = 60
+
+
+class _TerminalTaskError(str):
+    """An adapter outcome which must not be retried locally."""
 
 
 class DataFetchError(Exception):
@@ -731,6 +745,7 @@ class DataFetcherManager:
             # 默认数据源将在首次使用时延迟加载
             self._init_default_fetchers()
         self._fundamental_adapter = AkshareFundamentalAdapter()
+        self._a_stock_data_adapter = AStockDataFundamentalAdapter()
         self._yfinance_fundamental_adapter = YfinanceFundamentalAdapter()
         self._futu_fundamental_fetcher = None
         self._tickflow_fetcher = None
@@ -824,6 +839,7 @@ class DataFetcherManager:
         lock = self._get_fetcher_call_lock(fetcher)
         if get_current_stock_cancellation() is None:
             with lock:
+                check_request_budget()
                 return method(*args, **kwargs)
 
         raise_if_stock_cancelled()
@@ -831,6 +847,7 @@ class DataFetcherManager:
             raise_if_stock_cancelled()
         try:
             raise_if_stock_cancelled()
+            check_request_budget()
             result = method(*args, **kwargs)
         finally:
             lock.release()
@@ -993,7 +1010,7 @@ class DataFetcherManager:
             return ""
         if fetcher_name in {"TencentFetcher", "AkshareFetcher"}:
             return f"{exchange.lower()}{entry.bare_code}"
-        if fetcher_name == "TickFlowFetcher":
+        if fetcher_name in {"TickFlowFetcher", "BaostockFetcher"}:
             return f"{entry.bare_code}.{exchange}"
         if fetcher_name == "YfinanceFetcher":
             suffix = "SS" if exchange == "SH" else "SZ"
@@ -1040,7 +1057,9 @@ class DataFetcherManager:
         end_date: Optional[str],
         days: int,
     ) -> Tuple[pd.DataFrame, str]:
-        source_order = self._CN_INDEX_DAILY_SOURCE_ORDER
+        source_order = tuple(self._CN_INDEX_DAILY_SOURCE_ORDER)
+        if shared_enabled("baostock_protection"):
+            source_order += ("BaostockFetcher",)
         fetchers_by_name = {
             fetcher.name: fetcher for fetcher in self._get_fetchers_snapshot()
         }
@@ -1155,6 +1174,15 @@ class DataFetcherManager:
                 )
                 duration_ms = int((time.time() - attempt_start) * 1000)
                 if df is not None and not df.empty:
+                    if "code" in df.columns:
+                        source_code = provider_symbol.upper()
+                        codes = {str(code).strip().upper() for code in df["code"].dropna()}
+                        allowed_codes = {source_code, target.canonical_id.upper()}
+                        if target.matched_index is not None:
+                            allowed_codes.add(target.matched_index.bare_code)
+                            allowed_codes.update(alias.upper() for alias in target.matched_index.aliases)
+                        if codes - allowed_codes:
+                            raise DataFetchError("Daily bars refer to a different index")
                     record_provider_run(
                         data_type="daily_data",
                         provider=source_name,
@@ -2232,7 +2260,15 @@ class DataFetcherManager:
             )
             raise DataFetchError(error_summary)
 
+        guard_daily = market == "cn" or shared_enabled("eastmoney_protection")
+        daily_budget = RequestBudget(_DAILY_REQUEST_BUDGET_SECONDS) if guard_daily else None
+        eastmoney_restricted = False
         for attempt, fetcher in enumerate(fetchers, start=1):
+            if daily_budget is not None and daily_budget.remaining() <= 0:
+                errors.append("日线请求总预算已用尽")
+                break
+            if eastmoney_restricted and fetcher.name in {"AkshareFetcher", "EfinanceFetcher"}:
+                continue
             if not self._is_daily_source_available(fetcher, market):
                 errors.append(self._daily_source_unavailable_error(fetcher))
                 continue
@@ -2248,7 +2284,10 @@ class DataFetcherManager:
                     provider=fetcher.name,
                     operation="get_daily_data",
                 )
-                df = self._call_fetcher_method(
+                call = self._call_fetcher_method
+                if daily_budget is not None:
+                    call = partial(daily_budget.run, call)
+                df = call(
                     fetcher,
                     "get_daily_data",
                     stock_code=stock_code,
@@ -2258,6 +2297,11 @@ class DataFetcherManager:
                 )
                 
                 if df is not None and not df.empty:
+                    if guard_daily and "code" in df.columns:
+                        expected_code = normalize_stock_code(stock_code)
+                        returned_codes = set(df["code"].dropna().map(normalize_stock_code))
+                        if returned_codes and returned_codes != {expected_code}:
+                            raise DataFetchError("Daily bars refer to a different security")
                     duration_ms = int((time.time() - attempt_start) * 1000)
                     record_provider_run(
                         data_type="daily_data",
@@ -2290,6 +2334,12 @@ class DataFetcherManager:
                     self._record_daily_source_success(fetcher, market)
 
             except Exception as e:
+                if http_restricted(e) and fetcher.name in {"AkshareFetcher", "EfinanceFetcher"}:
+                    eastmoney_restricted = True
+                    fallback_to = next((
+                        candidate.name for candidate in fetchers[attempt:]
+                        if candidate.name not in {"AkshareFetcher", "EfinanceFetcher"}
+                    ), None)
                 error_type, error_reason = summarize_exception(e)
                 error_msg = f"[{fetcher.name}] ({error_type}) {error_reason}"
                 duration_ms = int((time.time() - attempt_start) * 1000)
@@ -2817,7 +2867,16 @@ class DataFetcherManager:
         primary_quote = None
         primary_fallback_from: Optional[str] = None
         
+        managed_tencent = shared_enabled("tencent_quote")
+        eastmoney_restricted = False
+        tencent_attempted = False
         for source_index, source in enumerate(source_priority):
+            if eastmoney_restricted and source in {"efinance", "akshare_em"}:
+                continue
+            if managed_tencent and source in {"tencent", "akshare_tencent"}:
+                if tencent_attempted:
+                    continue
+                tencent_attempted = True
             attempt_start = time.time()
             fallback_to = source_priority[source_index + 1] if source_index + 1 < len(source_priority) else None
             fetcher = None
@@ -2962,6 +3021,8 @@ class DataFetcherManager:
                         failed_sources.append(source)
                     
             except Exception as e:
+                if source in {"akshare_em", "efinance"} and http_restricted(e):
+                    eastmoney_restricted = True
                 error_msg = f"[{source}] failed: {str(e)}"
                 error_type, error_reason = summarize_exception(e)
                 record_provider_run(
@@ -3458,9 +3519,27 @@ class DataFetcherManager:
                     error_message=error_reason,
                     fallback_to=fallback_to,
                 )
+                if http_restricted(e):
+                    logger.warning("[%s] belong-board request restricted for %s: %s", fetcher.name, stock_code, e)
+                    return []
                 logger.debug(f"[{fetcher.name}] failed to fetch belong boards: {e}")
                 continue
-        return []
+        from .a_stock_data_adapter import get_concept_blocks
+
+        raise_if_stock_cancelled()
+        membership = get_concept_blocks(stock_code)
+        raise_if_stock_cancelled()
+        if membership["status"] != "ok":
+            return []
+        data = membership["data"]
+        types = {
+            board["code"]: label
+            for field, label in (("industry", "行业"), ("concept", "概念"), ("region", "地域"))
+            for board in data[field]
+        }
+        return self._normalize_belong_boards([
+            {**board, "type": types.get(board["code"])} for board in data["boards"]
+        ])
 
     def prefetch_stock_names(self, stock_codes: List[str], use_bulk: bool = False) -> None:
         """
@@ -3709,6 +3788,7 @@ class DataFetcherManager:
         result_holder: Dict[str, Any] = {}
         error_holder: Dict[str, Exception] = {}
 
+        budget = RequestBudget(timeout_value)
         slots = self._fundamental_timeout_slots
         state = {"completed": False, "timed_out": False}
         with self._fundamental_timeout_lock:
@@ -3720,7 +3800,7 @@ class DataFetcherManager:
         def runner() -> None:
             try:
                 if not is_current_stock_cancelled():
-                    result_holder["value"] = task()
+                    result_holder["value"] = budget.run(task)
             except Exception as exc:
                 error_holder["value"] = exc
             finally:
@@ -3756,6 +3836,7 @@ class DataFetcherManager:
         worker.join(timeout=timeout_value)
         with self._fundamental_timeout_lock:
             if not state["completed"]:
+                budget.cancelled.set()
                 abandoned.set()
                 if quarantine_key is not None:
                     state["timed_out"] = True
@@ -3764,7 +3845,18 @@ class DataFetcherManager:
                     )
                 return None, f"{task_name} timeout", int((time.monotonic() - start) * 1000)
         if "value" in error_holder:
-            return None, str(error_holder["value"]), int((time.monotonic() - start) * 1000)
+            exc = error_holder["value"]
+            response = restriction_response(exc)
+            status = getattr(response, "status_code", None)
+            timed_out = request_timed_out(exc)
+            error = str(exc) or (
+                f"HTTP {status}" if status is not None
+                else f"{task_name} timeout" if timed_out
+                else type(exc).__name__
+            )
+            if http_restricted(exc) or request_budget_exhausted(exc) or timed_out:
+                error = _TerminalTaskError(error)
+            return None, error, int((time.monotonic() - start) * 1000)
         return result_holder.get("value"), None, int((time.monotonic() - start) * 1000)
 
     def _run_with_retry(
@@ -3798,7 +3890,7 @@ class DataFetcherManager:
             if err is None:
                 return result, None, total_cost_ms
             last_error = err
-            if remaining_seconds <= 0:
+            if isinstance(err, _TerminalTaskError) or remaining_seconds <= 0:
                 break
 
         return None, last_error, total_cost_ms
@@ -4496,6 +4588,11 @@ class DataFetcherManager:
 
         capital_flow_status = result_ctx["capital_flow"].get("status", "not_supported")
         boards_status = result_ctx["boards"].get("status", "not_supported")
+        if shared_enabled("eastmoney_protection") and not is_etf:
+            result_ctx["margin"] = self.get_margin_context(
+                stock_code, budget_seconds=min(fetch_timeout, remaining_seconds),
+            )
+
         block_statuses = {
             "valuation": result_ctx["valuation"].get("status", "not_supported"),
             "growth": growth_status,
@@ -4575,6 +4672,41 @@ class DataFetcherManager:
             "errors": [reason],
             **blocks,
         }
+
+    def get_quarterly_financial_indicators(self, stock_code: str, year: int, quarter: int) -> Dict[str, Any]:
+        """Return explicit-period BaoStock indicators without invoking the complete fundamentals pipeline."""
+        from .shared_workspace import shared_enabled
+
+        if not shared_enabled("baostock_quarterly"):
+            return {"status": "not_enabled", "reason": "baostock_quarterly_disabled"}
+        fetcher = self._get_fetcher_by_name("BaostockFetcher", capability="quarterly_financial_indicators")
+        reader = getattr(fetcher, "get_quarterly_financial_indicators", None)
+        if reader is None:
+            return {"status": "not_enabled", "reason": "baostock_fetcher_unavailable"}
+        return reader(stock_code, year, quarter)
+
+    def get_valuation_history(self, stock_code: str, start_date: str, end_date: str) -> Dict[str, Any]:
+        """Read a dated valuation series without requesting a current quote."""
+        from .shared_workspace import shared_enabled
+
+        if not shared_enabled("baostock_valuation_history"):
+            return {"status": "not_enabled", "reason": "baostock_valuation_history_disabled"}
+        fetcher = self._get_fetcher_by_name("BaostockFetcher", capability="valuation_history")
+        if not callable(getattr(fetcher, "get_valuation_history", None)):
+            return {"status": "not_enabled", "reason": "baostock_fetcher_unavailable"}
+        return self._call_fetcher_method(fetcher, "get_valuation_history", stock_code, start_date, end_date)
+
+    def get_historical_minute_bars(self, stock_code: str, start_date: Optional[str], end_date: str, period: int,
+                                   count: int) -> Dict[str, Any]:
+        """Read only completed BaoStock sessions through the worktree capability."""
+        from .shared_workspace import shared_enabled, workspace_module
+
+        if not shared_enabled("baostock_history_minute"):
+            return {"status": "not_enabled", "reason": "baostock_history_minute_disabled"}
+        reader = workspace_module("stock_data_shared.minutes")
+        result = reader.historical_minutes(stock_code, start_date, end_date, period=period, count=count)
+        complete = result["quality"]["complete_sessions"] and len(result["rows"]) == count
+        return {**result, "status": "ok" if complete else "partial"}
 
     def build_not_supported_fundamental_context(
         self, stock_code: str, reason: str
@@ -4968,13 +5100,92 @@ class DataFetcherManager:
                     payload["errors"].append(f"{fetcher.name}: {sup_err}")
                 logger.warning("[capital flow] %s failed to fetch %s: %s", fetcher.name, stock_code, sup_err)
 
+    def _get_managed_capital_flow_context(self, stock_code: str, budget_seconds: Optional[float] = None) -> Dict[str, Any]:
+        """资金流向块（fail-open）。"""
+        from src.config import get_config
+
+        config = get_config()
+        source_stock_code = stock_code
+        explicit_index = parse_analysis_target(stock_code).asset_type == ParseStatus.INDEX
+        stock_code = normalize_stock_code(stock_code)
+        timeout = float(budget_seconds if budget_seconds is not None else config.fundamental_fetch_timeout_seconds)
+        stock_prefixes = ("000", "001", "002", "003", "300", "301", "600", "601", "603", "605", "688", "689",
+                          "43", "83", "87", "88", "92")
+        if (explicit_index or _market_tag(stock_code) != "cn" or not re.fullmatch(r"[0-9]{6}", stock_code)
+                or not stock_code.startswith(stock_prefixes) or stock_code.startswith("889")):
+            return self._build_fundamental_block(
+                "not_supported",
+                {"stock_flow_status": "not_supported", "sector_flow_status": "not_requested"},
+                [{"provider": "fundamental_pipeline", "result": "not_supported", "duration_ms": 0}],
+                ["not supported"],
+            )
+
+        if timeout <= 0:
+            return self._build_fundamental_block(
+                "failed",
+                {"stock_flow_status": "budget_exhausted", "sector_flow_status": "not_requested"},
+                [{"provider": "fundamental_pipeline", "result": "failed", "duration_ms": 0}],
+                ["fundamental stage timeout"],
+            )
+        payload, err, cost_ms = self._run_with_retry(
+            lambda: self._a_stock_data_adapter.get_capital_flow(source_stock_code),
+            timeout,
+            "capital_flow",
+        )
+        if not isinstance(payload, dict):
+            return self._build_fundamental_block(
+                "failed",
+                {},
+                [{"provider": "fundamental_pipeline", "result": "failed", "duration_ms": cost_ms}],
+                [err or "capital_flow failed"],
+            )
+
+        stock_flow = payload.get("stock_flow") or {}
+        sector_rankings = payload.get("sector_rankings") or {}
+        has_stock_flow = isinstance(stock_flow, dict) and any(
+            stock_flow.get(key) is not None for key in ("main_net_inflow", "inflow_5d", "inflow_10d", "inflow_20d")
+        )
+        has_sector_rankings = bool(sector_rankings.get("top")) or bool(sector_rankings.get("bottom"))
+        adapter_status = payload.get("status", "failed")
+        stock_status = payload.get("stock_flow_status", "ok" if has_stock_flow else adapter_status)
+        if has_stock_flow and has_sector_rankings and stock_status == "ok":
+            capital_flow_status = "ok"
+        elif has_stock_flow or has_sector_rankings:
+            capital_flow_status = "partial"
+        elif adapter_status in ("not_supported", "no_data"):
+            capital_flow_status = adapter_status
+        else:
+            capital_flow_status = "failed"
+
+        return self._build_fundamental_block(
+            capital_flow_status,
+            {
+                "stock_flow": stock_flow,
+                "stock_flow_metadata": payload.get("stock_flow_metadata", {}),
+                "stock_flow_status": stock_status,
+                "sector_rankings": sector_rankings,
+                "sector_flow_status": payload.get("sector_flow_status", "ok" if has_sector_rankings else "no_data"),
+                "stock_flow_diagnostics": {key: payload[key] for key in ("error_kind", "http_status", "request_count")
+                                           if key in payload},
+            },
+            self._normalize_source_chain(
+                payload.get("source_chain", []),
+                "capital_flow",
+                capital_flow_status,
+                cost_ms,
+            ),
+            list(payload.get("errors", [])) + ([err] if err else []),
+        )
+
     def get_capital_flow_context(self, stock_code: str, budget_seconds: Optional[float] = None) -> Dict[str, Any]:
         """资金流向块（fail-open）。"""
         from src.config import get_config
 
         config = get_config()
-        stock_code = normalize_stock_code(stock_code)
         timeout = float(budget_seconds if budget_seconds is not None else config.fundamental_fetch_timeout_seconds)
+        if shared_enabled("eastmoney_protection"):
+            return self._get_managed_capital_flow_context(stock_code, budget_seconds)
+        stock_code = normalize_stock_code(stock_code)
         # 与预算探测/补充循环同口径(_market_tag 不识别 .US/.N/.O 后缀)
         if _is_non_cn_request(stock_code) or _is_etf_code(stock_code):
             return self._build_fundamental_block(
@@ -5083,8 +5294,10 @@ class DataFetcherManager:
                 [{"provider": "fundamental_pipeline", "result": "failed", "duration_ms": 0}],
                 ["fundamental stage timeout"],
             )
+        adapter = (self._a_stock_data_adapter if shared_enabled("eastmoney_protection")
+                   else self._fundamental_adapter)
         payload, err, cost_ms = self._run_with_retry(
-            lambda: self._fundamental_adapter.get_margin_data(stock_code),
+            lambda: adapter.get_margin_data(stock_code),
             timeout,
             "margin",
         )

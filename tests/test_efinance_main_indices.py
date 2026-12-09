@@ -1,6 +1,5 @@
 import os
 import sys
-import types
 import unittest
 from unittest.mock import patch
 
@@ -43,11 +42,7 @@ class TestEfinanceMainIndices(unittest.TestCase):
                 "振幅": [1.2],
             }
         )
-        fake_efinance = types.SimpleNamespace(
-            stock=types.SimpleNamespace(get_realtime_quotes=lambda *args, **kwargs: fake_df)
-        )
-
-        with patch.dict(sys.modules, {"efinance": fake_efinance}):
+        with patch("data_provider.efinance_fetcher._get_market_quotes", return_value=fake_df):
             with patch.object(fetcher, "_set_random_user_agent", return_value=None), patch.object(
                 fetcher, "_enforce_rate_limit", return_value=None
             ):
@@ -77,11 +72,7 @@ class TestEfinanceMainIndices(unittest.TestCase):
                 "振幅": [1.2],
             }
         )
-        fake_efinance = types.SimpleNamespace(
-            stock=types.SimpleNamespace(get_realtime_quotes=lambda *args, **kwargs: fake_df)
-        )
-
-        with patch.dict(sys.modules, {"efinance": fake_efinance}):
+        with patch("data_provider.efinance_fetcher._get_market_quotes", return_value=fake_df):
             with patch.object(fetcher, "_set_random_user_agent", return_value=None), patch.object(
                 fetcher, "_enforce_rate_limit", return_value=None
             ):

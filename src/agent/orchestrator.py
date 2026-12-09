@@ -43,6 +43,7 @@ from src.agent.disagreement import (
     build_evidence_debate_brief,
     should_trigger_evidence_debate,
 )
+from src.agent.data_evidence import EVIDENCE_KEY, attach_market_data_evidence, merge_stage_evidence
 from src.agent.llm_adapter import LLMToolAdapter
 from src.core.stock_execution_context import raise_if_stock_cancelled, stock_child_thread_pool
 from src.agent.protocols import (
@@ -951,6 +952,11 @@ class AgentOrchestrator:
                 tc for tc in (result.meta.get("tool_calls_log") or [])
             )
             models_used.extend(result.meta.get("models_used", []))
+            if evidence := result.meta.get(EVIDENCE_KEY):
+                ctx.set_data(EVIDENCE_KEY, merge_stage_evidence(
+                    ctx.get_data(EVIDENCE_KEY, []), evidence, agent.agent_name,
+                ))
+
             elapsed_s = time.time() - t0
             if progress_callback:
                 progress_callback(stream_event(
@@ -2237,6 +2243,7 @@ class AgentOrchestrator:
                     opinion.reasoning = analysis_summary
                     opinion.raw_data = payload
                     break
+        attach_market_data_evidence(payload, ctx.get_data(EVIDENCE_KEY, []))
         return payload
 
     def _collect_strategy_synthesis(

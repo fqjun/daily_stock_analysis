@@ -117,6 +117,12 @@ class EfinanceRealtimeQuote:
         }
 
 
+from contextvars import copy_context
+from datetime import datetime
+from .eastmoney_requests import pagination_budget, protected_request
+from .request_budget import ProviderRequestStopped, RequestBudget, check_request_budget, http_restricted, request_budget_exhausted, request_timeout
+from .shared_workspace import shared_cache_for, shared_enabled
+
 logger = logging.getLogger(__name__)
 
 EASTMONEY_HISTORY_ENDPOINT = "push2his.eastmoney.com/api/qt/stock/kline/get"
@@ -211,14 +217,124 @@ def _ef_call_with_timeout(func, *args, timeout=None, **kwargs):
     abandoned = Event()
     executor = stock_child_thread_pool(1, "efinance", abandon_workers_when=abandoned)
     try:
-        future = executor.submit(func, *args, **kwargs)
-        return future.result(timeout=timeout)
+        check_request_budget()
+        timeout = request_timeout(timeout)
+        budget = RequestBudget(timeout)
+        future = executor.submit(copy_context().run, budget.run, func, *args, **kwargs)
+        try:
+            return future.result(timeout=budget.remaining())
+        finally:
+            budget.cancelled.set()
     except FuturesTimeoutError:
         abandoned.set()
         raise
     finally:
         # wait=False: calling thread returns immediately; worker cleans up later
         executor.shutdown(wait=False)
+
+
+_CLIST_URL = "https://push2.eastmoney.com/api/qt/clist/get"
+_CLIST_MAX_PAGES = 100
+
+
+def _read_market_quote_pages(session, fields, market_filter, headers, *, coordinated=None):
+    """Read each clist page once and reject incomplete or inconsistent snapshots."""
+    def page(number, page_size):
+        check_request_budget()
+        params = {
+            "pn": number, "pz": page_size, "po": "1", "np": "1",
+            "fltt": "2", "invt": "2", "fid": "f12", "fs": market_filter,
+            "fields": ",".join(fields),
+        }
+        def send():
+            return session.get(
+                _CLIST_URL, params=params, headers=headers, timeout=request_timeout((4, 7)),
+                allow_redirects=False, verify=True,
+            )
+
+        response = send() if coordinated is None else protected_request(send, _CLIST_URL, coordinated)
+        response.raise_for_status()
+        if not 200 <= response.status_code < 300:
+            raise requests.HTTPError(f"unexpected clist HTTP status {response.status_code}", response=response)
+        payload = response.json()
+        if not isinstance(payload, dict) or str(payload.get("rc", 0)) != "0":
+            raise DataFetchError("东财全市场行情业务返回失败")
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            raise DataFetchError("东财全市场行情缺少有效 data")
+        raw_total = data.get("total")
+        if not str(raw_total).isdigit():
+            raise DataFetchError("东财全市场行情缺少有效 total")
+        total = int(raw_total)
+        rows = data.get("diff")
+        if isinstance(rows, dict):
+            rows = list(rows.values())
+        if rows is None and total == 0:
+            rows = []
+        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+            raise DataFetchError("东财全市场行情 diff 格式异常")
+        return total, rows
+
+    total, first_page = page(1, 200)
+    if total == 0 and not first_page:
+        return []
+    page_size = len(first_page)
+    if not 0 < page_size <= min(total, 200):
+        raise DataFetchError("东财全市场行情首屏记录数与 total 不一致")
+    rows = []
+    keys = set()
+
+    def append_page(records):
+        for row in records:
+            key = (str(row.get("f13")), str(row.get("f12")))
+            if key in keys or any(value in ("", "None", "-") for value in key):
+                raise DataFetchError("东财全市场行情包含重复或无效证券标识")
+            keys.add(key)
+            rows.append(row)
+
+    append_page(first_page)
+    while len(rows) < total:
+        page_number = len(rows) // page_size + 1
+        next_total, next_rows = page(page_number, page_size)
+        if next_total != total or len(next_rows) != min(page_size, total - len(rows)):
+            raise DataFetchError(f"东财全市场行情第 {page_number} 页记录不完整或 total 变化")
+        append_page(next_rows)
+    return rows
+
+
+def _get_market_quotes(markets=None):
+    """Use efinance's market filters and output columns with local pagination."""
+    from efinance.common.config import EASTMONEY_QUOTE_FIELDS, EASTMONEY_REQUEST_HEADERS, FS_DICT, MARKET_NUMBER_DICT
+    from efinance.utils import to_numeric
+
+    columns = EASTMONEY_QUOTE_FIELDS
+    market_filter = ",".join(FS_DICT[name] for name in (markets or ["stock"]))
+    coordinated = shared_cache_for("eastmoney_protection")
+    with pagination_budget(coordinated, _CLIST_MAX_PAGES, _EF_CALL_TIMEOUT), requests.Session() as session:
+        rows = _read_market_quote_pages(session, columns, market_filter, EASTMONEY_REQUEST_HEADERS,
+                                        coordinated=coordinated)
+
+    df = pd.DataFrame(rows, columns=list(columns)).rename(columns=columns)
+    df = df.sort_values(
+        "涨跌幅", ascending=False, ignore_index=True,
+        key=lambda values: values.mask(values.map(lambda value: isinstance(value, str))),
+    )
+    df["行情ID"] = df["市场编号"].astype(str) + "." + df["代码"].astype(str)
+    df["市场类型"] = df["市场编号"].astype(str).map(MARKET_NUMBER_DICT)
+    if "更新时间戳" in df:
+        timestamps = pd.to_numeric(df.pop("更新时间戳"), errors="coerce")
+        df["更新时间"] = timestamps.map(lambda value: str(datetime.fromtimestamp(value)) if pd.notna(value) else None)
+    if "最新交易日" in df:
+        trading_dates = df.pop("最新交易日")
+        df["最新交易日"] = pd.to_datetime(trading_dates, format="%Y%m%d", errors="coerce").astype(str)
+    df = to_numeric(lambda: df)()
+    return df.rename(columns={"代码": "股票代码", "名称": "股票名称"})
+
+
+def _guarded_market_quotes(sdk_call, markets=None):
+    if shared_enabled("eastmoney_protection"):
+        return _get_market_quotes(markets)
+    return sdk_call() if markets is None else sdk_call(markets)
 
 
 def _classify_eastmoney_error(exc: Exception) -> Tuple[str, str]:
@@ -300,7 +416,7 @@ class EfinanceFetcher(BaseFetcher):
         self.sleep_max = sleep_max
         self._last_request_time: Optional[float] = None
         # 东财补丁开启才执行打补丁操作
-        if get_config().enable_eastmoney_patch:
+        if get_config().enable_eastmoney_patch and not shared_enabled("eastmoney_protection"):
             eastmoney_patch()
 
     @staticmethod
@@ -432,6 +548,9 @@ class EfinanceFetcher(BaseFetcher):
         - klt: 周期，101=日线
         - fqt: 复权方式，1=前复权
         """
+        if shared_enabled("eastmoney_protection"):
+            raise ProviderRequestStopped("unsupported", "sdk_tls_verification_disabled")
+
         import efinance as ef
         
         # 防封禁策略 1: 随机 User-Agent
@@ -532,6 +651,9 @@ class EfinanceFetcher(BaseFetcher):
         Returns:
             ETF historical OHLCV DataFrame
         """
+        if shared_enabled("eastmoney_protection"):
+            raise ProviderRequestStopped("unsupported", "sdk_tls_verification_disabled")
+
         import efinance as ef
 
         # Anti-ban strategy 1: random User-Agent
@@ -746,7 +868,7 @@ class EfinanceFetcher(BaseFetcher):
                 api_start = _time.time()
                 
                 # efinance 的实时行情 API (with timeout to avoid indefinite hangs)
-                df = _ef_call_with_timeout(ef.stock.get_realtime_quotes)
+                df = _ef_call_with_timeout(_guarded_market_quotes, ef.stock.get_realtime_quotes)
                 api_elapsed = _time.time() - api_start
 
                 if df is None or df.empty:
@@ -837,6 +959,8 @@ class EfinanceFetcher(BaseFetcher):
             circuit_breaker.record_failure(source_key, "timeout")
             return None
         except Exception as e:
+            if shared_enabled("eastmoney_protection") and (http_restricted(e) or request_budget_exhausted(e)):
+                raise
             logger.info(f"[API Error] Failed to fetch realtime quote(efinance) for {stock_code}: {e}")
             circuit_breaker.record_failure(source_key, str(e))
             return None
@@ -960,7 +1084,7 @@ class EfinanceFetcher(BaseFetcher):
                 logger.info("[API Call] ef.stock.get_realtime_quotes(['ETF']) fetching ETF realtime quotes...")
                 import time as _time
                 api_start = _time.time()
-                df = _ef_call_with_timeout(ef.stock.get_realtime_quotes, ['ETF'])
+                df = _ef_call_with_timeout(_guarded_market_quotes, ef.stock.get_realtime_quotes, ['ETF'])
                 api_elapsed = _time.time() - api_start
 
                 if df is None or df.empty:
@@ -1024,6 +1148,8 @@ class EfinanceFetcher(BaseFetcher):
             )
             return quote
         except Exception as e:
+            if shared_enabled("eastmoney_protection") and (http_restricted(e) or request_budget_exhausted(e)):
+                raise
             logger.info(f"[API Error] Failed to fetch ETF realtime quote(efinance) for {stock_code}: {e}")
             circuit_breaker.record_failure(source_key, str(e))
             return None
@@ -1052,7 +1178,7 @@ class EfinanceFetcher(BaseFetcher):
             logger.info("[API Call] Calling ef.stock.get_realtime_quotes for SH/SZ index quotes...")
             import time as _time
             api_start = _time.time()
-            df = _ef_call_with_timeout(ef.stock.get_realtime_quotes, ['沪深系列指数'])
+            df = _ef_call_with_timeout(_guarded_market_quotes, ef.stock.get_realtime_quotes, ['沪深系列指数'])
             api_elapsed = _time.time() - api_start
 
             if df is None or df.empty:
@@ -1120,6 +1246,8 @@ class EfinanceFetcher(BaseFetcher):
                 logger.info(f"[efinance] Fetched {len(results)} index quotes")
             return results if results else None
         except Exception as e:
+            if shared_enabled("eastmoney_protection") and (http_restricted(e) or request_budget_exhausted(e)):
+                raise
             logger.error(f"[efinance] Failed to fetch index quotes: {e}")
             return None
 
@@ -1154,7 +1282,7 @@ class EfinanceFetcher(BaseFetcher):
                     "[MarketStats] component=market_stats provider=EfinanceFetcher "
                     "api=ef.stock.get_realtime_quotes action=request_start"
                 )
-                df = _ef_call_with_timeout(ef.stock.get_realtime_quotes)
+                df = _ef_call_with_timeout(_guarded_market_quotes, ef.stock.get_realtime_quotes)
                 elapsed = time.monotonic() - started_at
                 logger.info(
                     "[MarketStats] component=market_stats provider=EfinanceFetcher "
@@ -1177,6 +1305,8 @@ class EfinanceFetcher(BaseFetcher):
 
             return self._calc_market_stats(df)
         except Exception as e:
+            if shared_enabled("eastmoney_protection") and (http_restricted(e) or request_budget_exhausted(e)):
+                raise
             logger.error(
                 "[MarketStats] component=market_stats provider=EfinanceFetcher "
                 "api=ef.stock.get_realtime_quotes action=failed error=%s",
@@ -1308,7 +1438,7 @@ class EfinanceFetcher(BaseFetcher):
             self._enforce_rate_limit()
 
             logger.info("[API Call] Calling ef.stock.get_realtime_quotes for industry sector quotes...")
-            df = _ef_call_with_timeout(ef.stock.get_realtime_quotes, ['行业板块'])
+            df = _ef_call_with_timeout(_guarded_market_quotes, ef.stock.get_realtime_quotes, ['行业板块'])
             if df is None or df.empty:
                 logger.warning("[efinance] Sector quote data is empty")
                 return None
@@ -1339,6 +1469,8 @@ class EfinanceFetcher(BaseFetcher):
             ]
             return top_sectors, bottom_sectors
         except Exception as e:
+            if shared_enabled("eastmoney_protection") and (http_restricted(e) or request_budget_exhausted(e)):
+                raise
             logger.error(f"[efinance] Failed to fetch sector rankings: {e}")
             return None
     

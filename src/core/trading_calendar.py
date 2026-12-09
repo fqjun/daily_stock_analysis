@@ -225,6 +225,19 @@ def get_next_trading_date(market: str, check_date: date) -> Optional[date]:
         return cal.date_to_session(check_date + timedelta(days=1), direction="next").date()
     except Exception as e:
         logger.warning("trading_calendar.get_next_trading_date unavailable: %s", e)
+def get_market_sessions_through(market: str, end_date: date, count: int) -> Optional[Tuple[str, ...]]:
+    """Return a complete exchange session window ending on end_date, or None if unverified."""
+    exchange = MARKET_EXCHANGE.get(market)
+    if not _XCALS_AVAILABLE or not exchange:
+        return None
+    try:
+        calendar = xcals.get_calendar(exchange)
+        sessions = calendar.sessions_window(end_date, -count)
+        if len(sessions) == count:
+            return tuple(session.date().isoformat() for session in sessions)
+        return None
+    except (ValueError, IndexError) as exc:
+        logger.debug("交易日窗口无法核验: %s", exc)
         return None
 
 

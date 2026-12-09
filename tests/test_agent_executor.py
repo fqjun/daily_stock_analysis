@@ -4,7 +4,7 @@ Tests for AgentExecutor with mocked LLM adapter.
 
 Covers:
 - ReAct loop: tool-calling → result feedback → final answer
-- Dashboard JSON parsing (markdown blocks, raw JSON, json_repair)
+- Dashboard JSON parsing (valid Markdown blocks, raw JSON and JSON embedded in text)
 - Max step limit
 - Tool execution error handling
 - _serialize_tool_result for various types
@@ -2016,6 +2016,9 @@ class TestDashboardParsing(unittest.TestCase):
 
     def test_parse_no_json(self):
         self.assertIsNone(parse_dashboard_json("This is just plain text with no JSON"))
+
+    def test_malformed_dashboard_json_is_not_repaired(self):
+        self.assertIsNone(parse_dashboard_json('```json\n{"decision_type": "buy",}\n```'))
 
 
 # ============================================================

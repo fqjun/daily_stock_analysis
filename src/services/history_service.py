@@ -19,6 +19,7 @@ from typing import Optional, Dict, Any, List, Tuple, TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
 from data_provider.us_index_mapping import get_us_stock_yf_symbol, normalize_us_hyphen_symbol
+from src.agent.data_evidence import append_market_data_evidence
 from src.config import get_config, resolve_news_window_days
 from src.formatters import markdown_to_plain_text
 from src.data.stock_index_loader import resolve_index_stock_code
@@ -1763,7 +1764,7 @@ class HistoryService:
             f"*{labels['generated_at_label']}: {report_time}*",
         ])
 
-        return "\n".join(report_lines)
+        return append_market_data_evidence("\n".join(report_lines), [result], report_language)
 
     @staticmethod
     def _format_strategy_skill_items(items: Any, report_language: str = "zh") -> str:

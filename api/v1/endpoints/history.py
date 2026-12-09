@@ -38,6 +38,7 @@ from api.v1.schemas.history import (
 )
 from api.v1.schemas.common import ErrorResponse
 from api.v1.schemas.run_flow import RunFlowSnapshot
+from src.agent.data_evidence import public_market_data_evidence
 from src.storage import DatabaseManager
 from src.report_language import (
     get_sentiment_label,
@@ -48,7 +49,7 @@ from src.report_language import (
 )
 from src.services.history_service import HistoryService, MarkdownReportGenerationError
 from src.services.analysis_service import asset_type_from_canonical_code
-from src.services.report_builder_service import extract_strategy_consensus
+from src.services.report_builder_service import extract_strategy_consensus, strip_raw_market_data_evidence
 from src.schemas.decision_action import build_action_fields
 from src.utils.data_processing import (
     normalize_model_used,
@@ -714,9 +715,10 @@ def get_history_detail(
         details = ReportDetails(
             news_content=result.get("news_content"),
             empty_news_disclosure=result.get("empty_news_disclosure"),
-            raw_result=result.get("raw_result"),
+            raw_result=strip_raw_market_data_evidence(result.get("raw_result")),
             context_snapshot=api_context_snapshot,
             analysis_context_pack_overview=analysis_context_pack_overview,
+            market_data_evidence=public_market_data_evidence(raw_result) or None,
             financial_report=extracted_fundamental.get("financial_report"),
             dividend_metrics=extracted_fundamental.get("dividend_metrics"),
             belong_boards=extracted_boards.get("belong_boards"),

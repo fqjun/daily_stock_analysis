@@ -55,11 +55,21 @@ from .realtime_types import (
     safe_float, safe_int  # 使用统一的类型转换函数
 )
 from .us_index_mapping import is_us_index_code, is_us_stock_code
+from .eastmoney_requests import protected_paged_sdk_call, protected_sdk_call
+from .request_budget import check_request_budget, http_restricted, request_timeout, request_budget_exhausted
+from .shared_workspace import shared_cache_for, shared_enabled, workspace_module
 
 
 # 保留旧的 RealtimeQuote 别名，用于向后兼容
 RealtimeQuote = UnifiedRealtimeQuote
 
+
+_AKSHARE_STOCK_CLIST = "https://82.push2.eastmoney.com/api/qt/clist/get"
+_AKSHARE_ETF_CLIST = "https://push2delay.eastmoney.com/api/qt/clist/get"
+_AKSHARE_HK_CLIST = "https://72.push2.eastmoney.com/api/qt/clist/get"
+_AKSHARE_INDUSTRY_CLIST = "https://17.push2.eastmoney.com/api/qt/clist/get"
+_AKSHARE_CONCEPT_CLIST = "https://79.push2.eastmoney.com/api/qt/clist/get"
+_AKSHARE_EASTMONEY_DAY = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
 
 logger = logging.getLogger(__name__)
 
@@ -438,7 +448,7 @@ class AkshareFetcher(BaseFetcher):
         self._history_call_timeout = _AKSHARE_HISTORY_CALL_TIMEOUT
         self._market_stats_call_timeout = _AKSHARE_MARKET_STATS_CALL_TIMEOUT
         # 东财补丁开启才执行打补丁操作
-        self._enable_eastmoney_patch = get_config().enable_eastmoney_patch
+        self._enable_eastmoney_patch = get_config().enable_eastmoney_patch and not shared_enabled("eastmoney_protection")
         if self._enable_eastmoney_patch:
             eastmoney_patch()
     
@@ -617,6 +627,7 @@ class AkshareFetcher(BaseFetcher):
         ]
 
         last_error = None
+        eastmoney_denial = None
 
         for fetch_method, source_name in methods:
             try:
@@ -628,8 +639,13 @@ class AkshareFetcher(BaseFetcher):
                     return df
             except Exception as e:
                 last_error = e
+                if source_name == "东方财富" and shared_enabled("eastmoney_protection") and http_restricted(e):
+                    eastmoney_denial = e
                 logger.warning(f"[Data Source] {source_name} failed: {e}")
                 # 继续尝试下一个
+
+        if eastmoney_denial is not None:
+            raise eastmoney_denial
 
         # 所有都失败
         raise DataFetchError(f"Akshare 所有渠道获取失败: {last_error}")
@@ -653,7 +669,8 @@ class AkshareFetcher(BaseFetcher):
             import time as _time
             api_start = _time.time()
 
-            df = ak.stock_zh_a_hist(
+            method = getattr(ak, "stock_zh_a_hist_em", None) if shared_enabled("eastmoney_protection") else None
+            df = protected_sdk_call(method or ak.stock_zh_a_hist, _AKSHARE_EASTMONEY_DAY,
                 symbol=stock_code,
                 period="daily",
                 start_date=start_date.replace('-', ''),
@@ -673,6 +690,8 @@ class AkshareFetcher(BaseFetcher):
                 return pd.DataFrame()
 
         except Exception as e:
+            if shared_enabled("eastmoney_protection") and http_restricted(e):
+                raise
             error_msg = str(e).lower()
             if any(keyword in error_msg for keyword in ['banned', 'blocked', '频率', 'rate', '限制']):
                 raise RateLimitError(f"Akshare(EM) 可能被限流: {e}") from e
@@ -691,14 +710,15 @@ class AkshareFetcher(BaseFetcher):
         self._enforce_rate_limit()
 
         try:
+            api_name = "stock_zh_a_daily" if hasattr(ak, "stock_zh_a_daily") else "stock_zh_a_hist_sina"
             df = _akshare_call_with_timeout(
-                ak.stock_zh_a_daily,
+                getattr(ak, api_name),
                 symbol=symbol,
                 start_date=start_date.replace('-', ''),
                 end_date=end_date.replace('-', ''),
                 adjust="qfq",
                 timeout=self._history_call_timeout,
-                call_name="ak.stock_zh_a_daily",
+                call_name=f"ak.{api_name}",
             )
 
             # 标准化新浪数据列名
@@ -805,7 +825,7 @@ class AkshareFetcher(BaseFetcher):
             api_start = _time.time()
             
             # 调用 akshare 获取 ETF 日线数据
-            df = ak.fund_etf_hist_em(
+            df = protected_sdk_call(ak.fund_etf_hist_em, _AKSHARE_EASTMONEY_DAY,
                 symbol=stock_code,
                 period="daily",
                 start_date=start_date.replace('-', ''),
@@ -831,6 +851,8 @@ class AkshareFetcher(BaseFetcher):
             return df
             
         except Exception as e:
+            if shared_enabled("eastmoney_protection") and http_restricted(e):
+                raise
             error_msg = str(e).lower()
             
             # 检测反爬封禁
@@ -1185,7 +1207,7 @@ class AkshareFetcher(BaseFetcher):
                         import time as _time
                         api_start = _time.time()
 
-                        df = ak.stock_zh_a_spot_em()
+                        df = protected_paged_sdk_call(ak.stock_zh_a_spot_em, _AKSHARE_STOCK_CLIST)
 
                         api_elapsed = _time.time() - api_start
                         logger.info(
@@ -1195,6 +1217,8 @@ class AkshareFetcher(BaseFetcher):
                         circuit_breaker.record_success(source_key)
                         break
                     except Exception as e:
+                        if http_restricted(e) or request_budget_exhausted(e):
+                            raise
                         last_error = e
                         logger.info(
                             f"[API Error] ak.stock_zh_a_spot_em failed (attempt {attempt}/2): {e}"
@@ -1256,6 +1280,8 @@ class AkshareFetcher(BaseFetcher):
             return quote
             
         except Exception as e:
+            if http_restricted(e) or request_budget_exhausted(e):
+                raise
             logger.info(f"[API Error] Failed to fetch {stock_code} realtime quote (EM): {e}")
             circuit_breaker.record_failure(source_key, str(e))
             return None
@@ -1428,6 +1454,21 @@ class AkshareFetcher(BaseFetcher):
         url = f"http://{TENCENT_REALTIME_ENDPOINT}={symbol}"
         api_start = time.time()
         
+        configured = shared_cache_for("tencent_quote")
+        if configured:
+            adapter = workspace_module("stock_data_shared.tencent_quote")
+            rows = adapter.snapshot_rows([symbol], configured, before_start=check_request_budget,
+                                         before_request=self._enforce_rate_limit, request_timeout=request_timeout)
+            row = rows.get(symbol)
+            if row is None:
+                return None
+            quote = self._tencent_quote_from_fields(stock_code, symbol, row["fields"], row["provenance"])
+            if quote is None:
+                circuit_breaker.record_failure(source_key, "Tencent quote identity or price did not match the request")
+                return None
+            circuit_breaker.record_success(source_key)
+            return quote
+
         try:
             headers = {
                 'Referer': 'http://finance.qq.com',
@@ -1511,44 +1552,12 @@ class AkshareFetcher(BaseFetcher):
                 circuit_breaker.record_failure(source_key, failure_message)
                 return None
             
+            quote = self._tencent_quote_from_fields(stock_code, symbol, fields)
+            if quote is None:
+                circuit_breaker.record_failure(source_key, "Tencent quote identity or price did not match the request")
+                return None
             circuit_breaker.record_success(source_key)
-            
-            # 腾讯数据字段顺序（完整）：
-            # 1:名称 2:代码 3:最新价 4:昨收 5:今开 6:成交量 7:外盘 8:内盘
-            # 9-28:买卖五档 30:时间戳 31:涨跌额 32:涨跌幅(%) 33:最高 34:最低 35:收盘/成交量/成交额
-            # 36:成交量(口径随 payload 变化) 37:成交额(万) 38:换手率(%) 39:市盈率 43:振幅(%)
-            # 44:流通市值(亿) 45:总市值(亿) 46:市净率 47:涨停价 48:跌停价 49:量比
-            # 使用 realtime_types.py 中的统一转换函数
-            amount = _parse_tencent_amount(fields)
-            try:
-                provider_timestamp = datetime.strptime(fields[30], "%Y%m%d%H%M%S").replace(
-                    tzinfo=ZoneInfo("Asia/Shanghai")
-                ).isoformat()
-            except ValueError:
-                provider_timestamp = None
-            quote = UnifiedRealtimeQuote(
-                code=stock_code,
-                name=fields[1] if len(fields) > 1 else "",
-                source=RealtimeSource.TENCENT,
-                provider_timestamp=provider_timestamp,
-                price=safe_float(fields[3]),
-                change_pct=safe_float(fields[32]),
-                change_amount=safe_float(fields[31]) if len(fields) > 31 else None,
-                volume=_normalize_tencent_volume(fields),
-                amount=amount,
-                open_price=safe_float(fields[5]),
-                high=safe_float(fields[33]) if len(fields) > 33 else None,  # 修正：字段 33 是最高价
-                low=safe_float(fields[34]) if len(fields) > 34 else None,  # 修正：字段 34 是最低价
-                pre_close=safe_float(fields[4]),
-                turnover_rate=safe_float(fields[38]) if len(fields) > 38 else None,
-                amplitude=safe_float(fields[43]) if len(fields) > 43 else None,
-                volume_ratio=safe_float(fields[49]) if len(fields) > 49 else None,  # 量比
-                pe_ratio=safe_float(fields[39]) if len(fields) > 39 else None,  # 市盈率
-                pb_ratio=safe_float(fields[46]) if len(fields) > 46 else None,  # 市净率
-                circ_mv=safe_float(fields[44]) * 100000000 if len(fields) > 44 and fields[44] else None,  # 流通市值(亿->元)
-                total_mv=safe_float(fields[45]) * 100000000 if len(fields) > 45 and fields[45] else None,  # 总市值(亿->元)
-            )
-            
+
             logger.info(
                 f"[Realtime-Tencent] {stock_code} {quote.name}: endpoint={TENCENT_REALTIME_ENDPOINT}, "
                 f"price={quote.price}, change={quote.change_pct}%, volume_ratio={quote.volume_ratio}, "
@@ -1572,6 +1581,61 @@ class AkshareFetcher(BaseFetcher):
             logger.info(failure_message)
             circuit_breaker.record_failure(source_key, failure_message)
             return None
+
+
+    @staticmethod
+    def _tencent_quote_from_fields(stock_code, symbol, fields, provenance=None):
+        if len(fields) < 45 or (fields[2] and fields[2].strip() != symbol[2:]):
+            return None
+        price = safe_float(fields[3])
+        if price is None or price <= 0:
+            return None
+        # 腾讯数据字段顺序（完整）：
+        # 1:名称 2:代码 3:最新价 4:昨收 5:今开 6:成交量 7:外盘 8:内盘
+        # 9-28:买卖五档 30:时间戳 31:涨跌额 32:涨跌幅(%) 33:最高 34:最低 35:收盘/成交量/成交额
+        # 36:成交量(口径随 payload 变化) 37:成交额(万) 38:换手率(%) 39:市盈率 43:振幅(%)
+        # 44:流通市值(亿) 45:总市值(亿) 46:市净率 47:涨停价 48:跌停价 49:量比
+        # 使用 realtime_types.py 中的统一转换函数
+        amount = _parse_tencent_amount(fields)
+        timestamp = fields[30] if len(fields) > 30 else ""
+        as_of = None
+        if len(timestamp) == 14 and timestamp.isascii() and timestamp.isdigit():
+            try:
+                as_of = datetime.strptime(timestamp, "%Y%m%d%H%M%S").replace(
+                    tzinfo=ZoneInfo("Asia/Shanghai")).isoformat(timespec="seconds")
+            except ValueError:
+                pass
+        circ_mv = safe_float(fields[44]) if len(fields) > 44 else None
+        total_mv = safe_float(fields[45]) if len(fields) > 45 else None
+        return UnifiedRealtimeQuote(
+            code=stock_code,
+            name=fields[1] if len(fields) > 1 else "",
+            source=RealtimeSource.TENCENT,
+            provider_timestamp=as_of,
+            as_of=as_of,
+            trade_date=as_of[:10] if as_of else None,
+            market=symbol[:2],
+            data_mode="snapshot",
+            volume_unit="shares",
+            provenance=provenance,
+            amount_unit="CNY",
+            price=price,
+            change_pct=safe_float(fields[32]),
+            change_amount=safe_float(fields[31]) if len(fields) > 31 else None,
+            volume=_normalize_tencent_volume(fields),
+            amount=amount,
+            open_price=safe_float(fields[5]),
+            high=safe_float(fields[33]) if len(fields) > 33 else None,  # 修正：字段 33 是最高价
+            low=safe_float(fields[34]) if len(fields) > 34 else None,  # 修正：字段 34 是最低价
+            pre_close=safe_float(fields[4]),
+            turnover_rate=safe_float(fields[38]) if len(fields) > 38 else None,
+            amplitude=safe_float(fields[43]) if len(fields) > 43 else None,
+            volume_ratio=safe_float(fields[49]) if len(fields) > 49 else None,  # 量比
+            pe_ratio=safe_float(fields[39]) if len(fields) > 39 else None,  # 市盈率
+            pb_ratio=safe_float(fields[46]) if len(fields) > 46 else None,  # 市净率
+            circ_mv=circ_mv * 100000000 if circ_mv is not None else None,  # 流通市值(亿->元)
+            total_mv=total_mv * 100000000 if total_mv is not None else None,  # 总市值(亿->元)
+        )
     
     def _get_etf_realtime_quote(self, stock_code: str) -> Optional[UnifiedRealtimeQuote]:
         """
@@ -1613,7 +1677,7 @@ class AkshareFetcher(BaseFetcher):
                         import time as _time
                         api_start = _time.time()
 
-                        df = ak.fund_etf_spot_em()
+                        df = protected_paged_sdk_call(ak.fund_etf_spot_em, _AKSHARE_ETF_CLIST)
 
                         api_elapsed = _time.time() - api_start
                         logger.info(
@@ -1623,6 +1687,8 @@ class AkshareFetcher(BaseFetcher):
                         circuit_breaker.record_success(source_key)
                         break
                     except Exception as e:
+                        if http_restricted(e) or request_budget_exhausted(e):
+                            raise
                         last_error = e
                         logger.info(f"[API Error] ak.fund_etf_spot_em failed (attempt {attempt}/2): {e}")
                         time.sleep(min(2 ** attempt, 5))
@@ -1676,6 +1742,8 @@ class AkshareFetcher(BaseFetcher):
             return quote
             
         except Exception as e:
+            if http_restricted(e) or request_budget_exhausted(e):
+                raise
             logger.info(f"[API Error] Failed to fetch ETF {stock_code} realtime quote: {e}")
             circuit_breaker.record_failure(source_key, str(e))
             return None
@@ -1795,7 +1863,7 @@ class AkshareFetcher(BaseFetcher):
                         import time as _time
                         api_start = _time.time()
 
-                        df = ak.stock_hk_spot_em()
+                        df = protected_paged_sdk_call(ak.stock_hk_spot_em, _AKSHARE_HK_CLIST)
 
                         api_elapsed = _time.time() - api_start
                         logger.info(
@@ -2087,11 +2155,14 @@ class AkshareFetcher(BaseFetcher):
                 "[MarketStats] component=market_stats provider=AkshareFetcher "
                 "api=ak.stock_zh_a_spot_em action=request_start"
             )
-            df = _akshare_call_with_timeout(
-                ak.stock_zh_a_spot_em,
-                timeout=self._market_stats_call_timeout,
-                call_name="ak.stock_zh_a_spot_em",
-            )
+            if shared_enabled("eastmoney_protection"):
+                df = protected_paged_sdk_call(ak.stock_zh_a_spot_em, _AKSHARE_STOCK_CLIST)
+            else:
+                df = _akshare_call_with_timeout(
+                    ak.stock_zh_a_spot_em,
+                    timeout=self._market_stats_call_timeout,
+                    call_name="ak.stock_zh_a_spot_em",
+                )
             elapsed = time.monotonic() - started_at
             logger.info(
                 "[MarketStats] component=market_stats provider=AkshareFetcher "
@@ -2297,7 +2368,7 @@ class AkshareFetcher(BaseFetcher):
             self._enforce_rate_limit()
 
             logger.info("[API Call] ak.stock_board_industry_name_em() fetching sector rankings...")
-            df = ak.stock_board_industry_name_em()
+            df = protected_paged_sdk_call(ak.stock_board_industry_name_em, _AKSHARE_INDUSTRY_CLIST)
             if df is not None and not df.empty:
                 change_col = '涨跌幅'
                 name = '板块名称'
@@ -2327,6 +2398,8 @@ class AkshareFetcher(BaseFetcher):
         """Get the official concept quote rankings."""
         import akshare as ak
 
+        if shared_enabled("eastmoney_protection"):
+            protected_paged_sdk_call(ak.stock_board_concept_name_em, _AKSHARE_CONCEPT_CLIST)
         return self._get_board_quote_rankings(ak.stock_board_concept_name_em, n, specific_themes=specific_themes)
 
     def get_board_movers_sample_rankings(self, n: int = 5) -> Optional[Tuple[List[Dict], List[Dict]]]:
