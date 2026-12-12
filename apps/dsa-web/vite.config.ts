@@ -1,12 +1,13 @@
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import { defineConfig, type Plugin, type UserConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 import path from 'path'
 
-const frontendDir = __dirname
+const frontendDir = fileURLToPath(new URL('.', import.meta.url))
 const repoRoot = path.resolve(frontendDir, '../..')
 const packageJson = JSON.parse(
   readFileSync(new URL('./package.json', import.meta.url), 'utf-8'),
@@ -259,7 +260,7 @@ export const createViteConfig = (
     },
     build: {
       // 打包输出到项目根目录的 static 文件夹
-      outDir: path.resolve(__dirname, '../../static'),
+      outDir: path.resolve(repoRoot, 'static'),
       emptyOutDir: true,
       rollupOptions: {
         output: {
