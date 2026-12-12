@@ -415,8 +415,8 @@ def get_stock_profile(
         404: {"description": "股票不存在", "model": ErrorResponse},
         500: {"description": "服务器错误", "model": ErrorResponse},
     },
-    summary="获取股票实时行情",
-    description="获取指定股票的最新行情数据"
+    summary="获取股票或指数报价快照",
+    description="获取报价与供应商时间，来源时间不明时明确标记"
 )
 def get_stock_quote(stock_code: str) -> StockQuote:
     """
@@ -448,20 +448,7 @@ def get_stock_quote(stock_code: str) -> StockQuote:
                 }
             )
         
-        return StockQuote(
-            stock_code=result.get("stock_code", stock_code),
-            stock_name=result.get("stock_name"),
-            current_price=result.get("current_price", 0.0),
-            change=result.get("change"),
-            change_percent=result.get("change_percent"),
-            open=result.get("open"),
-            high=result.get("high"),
-            low=result.get("low"),
-            prev_close=result.get("prev_close"),
-            volume=result.get("volume"),
-            amount=result.get("amount"),
-            update_time=result.get("update_time")
-        )
+        return StockQuote.model_validate(result)
         
     except HTTPException:
         raise

@@ -5,6 +5,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from api.app import create_app
@@ -294,3 +296,201 @@ def test_v1_prefix_is_applied_at_app_mount_level() -> None:
     assert "/api/v1/decision-signals" in runtime_paths
     assert "/api/v1/history/" not in runtime_paths
     assert "/api/v1/decision-signals/" not in runtime_paths
+
+
+@pytest.fixture
+def quote_http(monkeypatch):
+    from api.v1.endpoints.stocks import router
+    from src.services import stock_service
+
+    # Only the quote supplier and unused repository construction are isolated.
+    monkeypatch.setattr(stock_service, "StockRepository", lambda: None)
+    app = FastAPI()
+    app.include_router(router, prefix="/api/v1/stocks")
+    with TestClient(app) as client:
+        yield client
+
+
+@pytest.mark.parametrize(("as_of", "trade_date", "expected_as_of", "state"), [
+    ("2026-12-01T16:14:10+08:00", "2026-12-01", "2026-12-01T16:14:10+08:00", "previous_date"),
+    (None, "2026-12-01", None, "timestamp_unverified"),
+    ("2026-12-01T16:14:10", "2026-12-01", None, "timestamp_unverified"),
+    ("2026-12-01T16:14:10+08:00", "2026-12-02", None, "timestamp_unverified"),
+])
+def test_quote_http_keeps_provider_time_and_index_unit(
+    quote_http, monkeypatch, as_of, trade_date, expected_as_of, state
+):
+    from types import SimpleNamespace
+    from data_provider.realtime_types import RealtimeSource, UnifiedRealtimeQuote
+
+    def get_quote(stock_code):
+        assert stock_code == "000300.SH"
+        return UnifiedRealtimeQuote(
+            code=stock_code, name="沪深300", price=4082.27, market="sh",
+            trade_date=trade_date, as_of=as_of, source=RealtimeSource.TENCENT, data_mode="snapshot",
+            provenance={"instrument_type": "index", "snapshot_date_status": "previous_date"},
+        )
+
+    monkeypatch.setattr("data_provider.base.DataFetcherManager", lambda: SimpleNamespace(get_realtime_quote=get_quote))
+    response = quote_http.get("/api/v1/stocks/000300.SH/quote")
+    assert response.status_code == 200
+    body = response.json()
+    assert (body["stock_code"], body["current_price"], body["price_unit"], body["source"], body["data_mode"]) == (
+        "000300.SH", 4082.27, "points", "tencent", "snapshot"
+    )
+    assert body["as_of"] == body["update_time"] == expected_as_of
+    assert body["trade_date"] == ("2026-12-01" if expected_as_of else None)
+    assert body["quote_time_status"] == state
+
+
+@pytest.mark.parametrize("provider_timestamp", ["2026-12-01T15:00:00+08:00", None])
+def test_quote_http_preserves_upstream_provider_metadata(quote_http, monkeypatch, provider_timestamp):
+    from types import SimpleNamespace
+
+    from data_provider.realtime_types import RealtimeSource, UnifiedRealtimeQuote
+
+    quote = UnifiedRealtimeQuote(
+        code="600519", source=RealtimeSource.TENCENT, price=1500,
+        provider_timestamp=provider_timestamp, quote_date="2026-12-01",
+    )
+    monkeypatch.setattr(
+        "data_provider.base.DataFetcherManager", lambda: SimpleNamespace(get_realtime_quote=lambda _: quote),
+    )
+    response = quote_http.get("/api/v1/stocks/600519/quote")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["as_of"] == body["update_time"] == provider_timestamp
+    assert body["trade_date"] == "2026-12-01"
+
+
+@pytest.mark.parametrize("failure", ("unavailable", "dependency_missing", "invalid_price"))
+def test_quote_http_returns_no_placeholder_price(quote_http, monkeypatch, failure):
+    from types import SimpleNamespace
+
+    def make_manager():
+        if failure == "dependency_missing":
+            raise ImportError("simulated unavailable data adapter")
+        result = SimpleNamespace(price=0) if failure == "invalid_price" else None
+        return SimpleNamespace(get_realtime_quote=lambda _: result)
+
+    monkeypatch.setattr("data_provider.base.DataFetcherManager", make_manager)
+    response = quote_http.get("/api/v1/stocks/000300.SH/quote")
+    assert response.status_code == 404
+    assert "current_price" not in response.json() and "update_time" not in response.json()
+
+
+def test_quote_http_keeps_real_tencent_collection_and_cache_evidence(quote_http, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from data_provider import akshare_fetcher, base
+    from data_provider.shared_workspace import workspace_root
+
+    workspace = workspace_root()
+    evidence_dir = workspace if (workspace / "DATA_SOURCE_TEST_RESULTS.json").is_file() else workspace / "reports"
+    if not (evidence_dir / "DATA_SOURCE_TEST_RESULTS.json").is_file():
+        pytest.skip("The shared stock workspace contains the archived Tencent sample.")
+    monkeypatch.syspath_prepend(str(workspace))
+    from stock_data_shared import SharedCache
+    from stock_data_shared import tencent_quote, test_tencent_quote_routes
+    from stock_data_shared.test_tencent_quote_routes import OBSERVED, _line, _response
+
+    symbol = "sh000300"
+    monkeypatch.setattr(test_tencent_quote_routes, "ROOT", evidence_dir)
+    sample = test_tencent_quote_routes._samples()[symbol]
+    send = Mock(return_value=_response(_line(symbol, sample)))
+    monkeypatch.setattr(tencent_quote.requests, "get", send)
+    monkeypatch.setattr(tencent_quote, "_now", lambda: OBSERVED)
+    monkeypatch.setattr(tencent_quote, "REQUEST_INTERVAL", 0)
+
+    cache = SharedCache(tmp_path / "quotes.sqlite")
+    monkeypatch.setattr(akshare_fetcher, "shared_cache_for", lambda name: (cache, "offline"))
+    monkeypatch.setattr(akshare_fetcher, "workspace_module", lambda name: tencent_quote)
+    monkeypatch.setattr("data_provider.shared_workspace.shared_enabled", lambda name: name == "tencent_quote")
+    monkeypatch.setattr(akshare_fetcher, "shared_enabled", lambda name: name == "tencent_quote")
+    monkeypatch.setattr("src.config.get_config", lambda: SimpleNamespace(
+        enable_realtime_quote=True, realtime_source_priority="tencent",
+    ))
+    monkeypatch.setattr(base, "record_provider_run", lambda **kwargs: None)
+
+    fetcher = object.__new__(akshare_fetcher.AkshareFetcher)
+    monkeypatch.setattr(fetcher, "_enforce_rate_limit", lambda: None)
+    manager = base.DataFetcherManager(fetchers=[fetcher])
+    monkeypatch.setattr(base, "DataFetcherManager", lambda: manager)
+
+    cold_response = quote_http.get("/api/v1/stocks/000300.SH/quote")
+    hot_response = quote_http.get("/api/v1/stocks/000300.SH/quote")
+    assert cold_response.status_code == hot_response.status_code == 200
+    cold, hot = (response.json() for response in (cold_response, hot_response))
+    for body in (cold, hot):
+        assert (body["stock_code"], body["source"], body["current_price"], body["price_unit"]) == (
+            "sh000300", "tencent", float(sample["price"]), "points",
+        )
+        assert body["as_of"] == body["update_time"] == "2026-12-01T16:14:10+08:00"
+        assert body["observed_at"] == OBSERVED.isoformat() == "2026-12-01T23:13:10+08:00"
+        assert body["trade_date"] == "2026-12-01" and body["quote_time_status"] == "current_date"
+    assert cold["cache_hit"] is False and cold["source_request_count"] == 1
+    assert hot["cache_hit"] is True and hot["source_request_count"] == 0
+    send.assert_called_once()
+    assert send.call_args.args[0].endswith("q=sh000300")
+
+
+@pytest.mark.parametrize(("provider", "provenance", "observed_at", "cache_hit", "source_request_count"), [
+    ("tencent", None, None, None, None),
+    ("tencent", "invalid-provenance", None, None, None),
+    ("tencent", {"upstream": "qt.gtimg.cn", "collected_at": None, "cache_hit": None, "request_count": None},
+     None, None, None),
+    ("tencent", {"upstream": "qt.gtimg.cn", "collected_at": "2026-12-02T09:30:10", "cache_hit": "false",
+                 "request_count": True}, None, None, None),
+    ("tencent", {"upstream": "qt.gtimg.cn", "collected_at": "invalid", "cache_hit": 1, "request_count": -1},
+     None, None, None),
+    ("tencent", {"upstream": "qt.gtimg.cn", "collected_at": "2026-12-02", "cache_hit": False, "request_count": 0},
+     None, False, 0),
+    ("tencent", {"upstream": "qt.gtimg.cn", "collected_at": "2026-12-02T01:30:10.500000Z", "cache_hit": False,
+                 "request_count": 1}, "2026-12-02T01:30:10.500000+00:00", False, 1),
+    ("tencent", {"upstream": "different-source", "collected_at": "2026-12-02T09:30:10+08:00", "cache_hit": True,
+                 "request_count": 0}, None, None, None),
+    ("sina", {"upstream": "qt.gtimg.cn", "collected_at": "2026-12-02T09:30:10+08:00", "cache_hit": True,
+              "request_count": 0}, None, None, None),
+])
+def test_quote_http_safely_projects_only_verified_collection_fields(
+    quote_http, monkeypatch, provider, provenance, observed_at, cache_hit, source_request_count,
+):
+    from types import SimpleNamespace
+
+    from data_provider.realtime_types import RealtimeSource, UnifiedRealtimeQuote
+
+    quote = UnifiedRealtimeQuote(
+        code="600519", price=1481.06, source=RealtimeSource(provider), as_of="2026-12-01T16:14:36+08:00",
+        trade_date="2026-12-01", market="sh", provenance=provenance,
+    )
+    manager = SimpleNamespace(get_realtime_quote=lambda _: quote)
+    monkeypatch.setattr("data_provider.base.DataFetcherManager", lambda: manager)
+    response = quote_http.get("/api/v1/stocks/600519/quote")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["source"] == provider and body["as_of"] == "2026-12-01T16:14:36+08:00"
+    assert body["observed_at"] == observed_at and body["cache_hit"] is cache_hit
+    assert body["source_request_count"] == source_request_count
+
+
+def test_quote_http_keeps_previous_quote_date_even_when_freshly_collected(quote_http, monkeypatch):
+    from types import SimpleNamespace
+
+    from data_provider.realtime_types import RealtimeSource, UnifiedRealtimeQuote
+
+    quote = UnifiedRealtimeQuote(
+        code="600519", price=1481.06, amount=0, source=RealtimeSource.TENCENT,
+        as_of="2026-12-01T16:14:36+08:00", trade_date="2026-12-01", market="sh",
+        provenance={"upstream": "qt.gtimg.cn", "collected_at": "2026-12-02T09:30:10+08:00",
+                    "snapshot_date_status": "previous_date", "cache_hit": False, "request_count": 1},
+    )
+    manager = SimpleNamespace(get_realtime_quote=lambda _: quote)
+    monkeypatch.setattr("data_provider.base.DataFetcherManager", lambda: manager)
+    response = quote_http.get("/api/v1/stocks/600519/quote")
+    assert response.status_code == 200
+    body = response.json()
+    assert (body["quote_time_status"], body["trade_date"], body["as_of"], body["observed_at"]) == (
+        "previous_date", "2026-12-01", "2026-12-01T16:14:36+08:00", "2026-12-02T09:30:10+08:00",
+    )
+    assert body["cache_hit"] is False and body["source_request_count"] == 1 and body["amount"] == 0

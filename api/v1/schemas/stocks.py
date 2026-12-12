@@ -32,9 +32,21 @@ class StockQuote(BaseModel):
     high: Optional[float] = Field(None, description="最高价")
     low: Optional[float] = Field(None, description="最低价")
     prev_close: Optional[float] = Field(None, description="昨收价")
-    volume: Optional[float] = Field(None, description="成交量（股）")
-    amount: Optional[float] = Field(None, description="成交额（元）")
-    update_time: Optional[str] = Field(None, description="更新时间")
+    volume: Optional[float] = Field(None, description="成交量，单位见 volume_unit")
+    amount: Optional[float] = Field(None, description="成交额，单位见 amount_unit")
+    update_time: Optional[str] = Field(None, description="来源报价时间，与 as_of 兼容")
+    as_of: Optional[str] = Field(None, description="带时区的来源报价时间")
+    observed_at: Optional[str] = Field(None, description="带时区的报价采集时间")
+    cache_hit: Optional[bool] = Field(None, description="是否命中该来源的共享报价缓存")
+    source_request_count: Optional[int] = Field(None, description="本次调用对该报价来源发出的请求次数")
+    trade_date: Optional[str] = Field(None, description="来源报价对应的交易日")
+    source: Optional[str] = Field(None, description="数据供应商")
+    market: Optional[str] = Field(None, description="市场标识")
+    data_mode: Optional[str] = Field(None, description="行情形态")
+    price_unit: Optional[str] = Field(None, description="价格或指数点位单位")
+    volume_unit: Optional[str] = Field(None, description="供应商确认的成交量单位")
+    amount_unit: Optional[str] = Field(None, description="供应商确认的成交额单位")
+    quote_time_status: Optional[str] = Field(None, description="报价时间状态")
     
     model_config = ConfigDict(json_schema_extra={
         "example": {
@@ -49,7 +61,11 @@ class StockQuote(BaseModel):
             "prev_close": 1785.00,
             "volume": 10000000,
             "amount": 18000000000,
-            "update_time": "2024-01-01T15:00:00"
+            "update_time": "2024-01-02T15:00:00+08:00",
+            "as_of": "2024-01-02T15:00:00+08:00",
+            "trade_date": "2024-01-02",
+            "data_mode": "snapshot",
+            "quote_time_status": "timestamp_available"
         }
     })
 

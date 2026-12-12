@@ -10,12 +10,23 @@
 """
 
 import logging
-from datetime import datetime, timedelta
+from datetime import date, datetime
+from math import isfinite
 from typing import Optional, Dict, Any, List
 
 from src.repositories.stock_repo import StockRepository
 
 logger = logging.getLogger(__name__)
+
+
+def _aware_quote_time(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        timestamp = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return timestamp if timestamp.utcoffset() is not None else None
 
 
 class StockService:
@@ -46,9 +57,41 @@ class StockService:
             manager = DataFetcherManager()
             quote = manager.get_realtime_quote(stock_code)
             
-            if quote is None:
-                logger.warning(f"Failed to get realtime quote for {stock_code}")
+            price = getattr(quote, "price", None)
+            if price is None or isinstance(price, bool) or not isfinite(price) or price <= 0:
+                logger.warning("获取 %s 行情失败：缺少有效价格", stock_code)
                 return None
+
+            supplied = _aware_quote_time(getattr(quote, "as_of", None)) or _aware_quote_time(
+                getattr(quote, "provider_timestamp", None)
+            )
+            trade_date = getattr(quote, "trade_date", None)
+            provider_date = getattr(quote, "quote_date", None)
+            if supplied is not None:
+                date_from_time = supplied.date().isoformat()
+                if all(day is None or day == date_from_time for day in (trade_date, provider_date)):
+                    as_of, trade_date = supplied.isoformat(), date_from_time
+                else:
+                    as_of = trade_date = None
+            else:
+                as_of = None
+                try:
+                    trade_date = date.fromisoformat(provider_date).isoformat()
+                except (TypeError, ValueError):
+                    trade_date = None
+            provenance = getattr(quote, "provenance", None)
+            if not isinstance(provenance, dict):
+                provenance = {}
+            provider = getattr(quote, "source", None)
+            source = getattr(provider, "value", provider)
+            shared_quote = provenance if source == "tencent" and provenance.get("upstream") == "qt.gtimg.cn" else {}
+            observed_at = _aware_quote_time(shared_quote.get("collected_at"))
+            cache_hit = shared_quote.get("cache_hit")
+            request_count = shared_quote.get("request_count")
+            time_status = "timestamp_unverified"
+            if as_of is not None:
+                snapshot_status = provenance.get("snapshot_date_status")
+                time_status = snapshot_status if snapshot_status in ("current_date", "previous_date") else "timestamp_available"
             
             # UnifiedRealtimeQuote 是 dataclass，使用 getattr 安全访问字段
             # 字段映射: UnifiedRealtimeQuote -> API 响应
@@ -66,7 +109,7 @@ class StockService:
             return {
                 "stock_code": getattr(quote, "code", stock_code),
                 "stock_name": getattr(quote, "name", None),
-                "current_price": getattr(quote, "price", 0.0) or 0.0,
+                "current_price": price,
                 "change": getattr(quote, "change_amount", None),
                 "change_percent": getattr(quote, "change_pct", None),
                 "open": getattr(quote, "open_price", None),
@@ -75,12 +118,24 @@ class StockService:
                 "prev_close": getattr(quote, "pre_close", None),
                 "volume": getattr(quote, "volume", None),
                 "amount": getattr(quote, "amount", None),
-                "update_time": datetime.now().isoformat(),
+                "update_time": as_of,
+                "as_of": as_of,
+                "observed_at": observed_at.isoformat() if observed_at is not None else None,
+                "cache_hit": cache_hit if type(cache_hit) is bool else None,
+                "source_request_count": request_count if type(request_count) is int and request_count >= 0 else None,
+                "trade_date": trade_date,
+                "market": getattr(quote, "market", None),
+                "data_mode": getattr(quote, "data_mode", None) or "snapshot",
+                "source": source,
+                "price_unit": "points" if provenance.get("instrument_type") == "index" else None,
+                "volume_unit": getattr(quote, "volume_unit", None),
+                "amount_unit": getattr(quote, "amount_unit", None),
+                "quote_time_status": time_status,
             }
-            
+
         except ImportError:
-            logger.warning("DataFetcherManager not found, using placeholder data")
-            return self._get_placeholder_quote(stock_code)
+            logger.warning("DataFetcherManager 不可用，无法返回行情")
+            return None
         except Exception as e:
             logger.error(f"Failed to get realtime quote: {e}", exc_info=True)
             return None
@@ -176,28 +231,3 @@ class StockService:
         except Exception as e:
             logger.error(f"Failed to get historical data: {e}", exc_info=True)
             return {"stock_code": stock_code, "period": period, "data": []}
-    
-    def _get_placeholder_quote(self, stock_code: str) -> Dict[str, Any]:
-        """
-        获取占位行情数据（用于测试）
-        
-        Args:
-            stock_code: 股票代码
-            
-        Returns:
-            占位行情数据
-        """
-        return {
-            "stock_code": stock_code,
-            "stock_name": f"股票{stock_code}",
-            "current_price": 0.0,
-            "change": None,
-            "change_percent": None,
-            "open": None,
-            "high": None,
-            "low": None,
-            "prev_close": None,
-            "volume": None,
-            "amount": None,
-            "update_time": datetime.now().isoformat(),
-        }
