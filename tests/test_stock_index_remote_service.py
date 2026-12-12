@@ -84,6 +84,37 @@ def test_refresh_remote_stock_index_cache_decodes_remote_payload_as_utf8(tmp_pat
     assert json.loads(cache_path.read_text(encoding="utf-8"))[0][2] == "平安银行"
 
 
+def test_refresh_preserves_supported_markets_when_remote_adds_taiwan(tmp_path: Path) -> None:
+    settings = service.RemoteStockIndexSettings(cache_path=tmp_path / "stocks.index.json")
+    local = _bse_stock_index_payload()
+    korean = ["005930.KS", "005930.KS", "三星电子", "", "", [], "KR", "stock", True, 30]
+    japanese = ["7203.T", "7203.T", "丰田汽车", "", "", [], "JP", "stock", True, 30]
+    taiwanese = ["2330.TW", "2330.TW", "台积电", "", "", [], "TW", "stock", True, 30]
+    supported = [japanese, *local, korean]
+    with patch.object(service.requests, "get", return_value=_response([*supported, taiwanese])):
+        result = service.refresh_remote_stock_index_cache(settings)
+
+    assert result.refreshed is True
+    assert json.loads(settings.cache_path.read_bytes()) == supported
+    assert service.is_valid_remote_stock_index_file(settings.cache_path)
+
+
+@pytest.mark.parametrize("invalid_market", ["UNKNOWN", "TW"])
+def test_refresh_keeps_old_cache_if_projected_index_is_invalid(tmp_path: Path, invalid_market: str) -> None:
+    path = tmp_path / "stocks.index.json"
+    previous = _bse_stock_index_payload()
+    path.write_text(json.dumps(previous, ensure_ascii=False), encoding="utf-8")
+    settings = service.RemoteStockIndexSettings(cache_path=path, ttl_hours=0)
+    incoming = _stock_index_payload()
+    incoming[-1][6] = invalid_market
+    with patch.object(service.requests, "get", return_value=_response(incoming)):
+        result = service.refresh_remote_stock_index_cache(settings)
+
+    assert not result.refreshed
+    assert json.loads(path.read_bytes()) == previous
+    assert ("unsupported market" if invalid_market == "UNKNOWN" else "unexpectedly small") in result.error
+
+
 def test_refresh_remote_stock_index_cache_clears_backend_loader_cache(tmp_path: Path) -> None:
     cache_path = tmp_path / "stocks.index.json"
     settings = service.RemoteStockIndexSettings(cache_path=cache_path)

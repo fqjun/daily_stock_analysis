@@ -27,6 +27,7 @@ DEFAULT_STOCK_INDEX_REMOTE_TTL_HOURS = 48
 DEFAULT_STOCK_INDEX_REMOTE_TIMEOUT_SECONDS = 10
 DEFAULT_STOCK_INDEX_REMOTE_MAX_FAILURES = 3
 SUPPORTED_STOCK_INDEX_MARKETS = {"CN", "HK", "US", "BSE", "JP", "KR"}
+_OPTIONAL_REMOTE_MARKETS = {"TW"}
 
 _REMOTE_REFRESH_LOCK = Lock()
 _REMOTE_FAILURE_LOCK = Lock()
@@ -154,8 +155,18 @@ def _download_remote_stock_index(settings: RemoteStockIndexSettings) -> bytes:
 
     content = response.content
     payload = json.loads(content.decode("utf-8"))
-    validate_stock_index_payload(payload)
-    return content
+    if not isinstance(payload, list):
+        raise ValueError("stock index payload must be a list")
+    unavailable = _OPTIONAL_REMOTE_MARKETS - SUPPORTED_STOCK_INDEX_MARKETS
+    local_rows = [
+        row for row in payload
+        if not (isinstance(row, list) and len(row) >= 10 and isinstance(row[6], str) and row[6] in unavailable)
+    ]
+    validate_stock_index_payload(local_rows)
+    if len(local_rows) == len(payload):
+        return content
+    logger.info("[stock-index] skipped %d entries for unsupported optional markets", len(payload) - len(local_rows))
+    return json.dumps(local_rows, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
 def _atomic_write(cache_path: Path, content: bytes) -> None:
