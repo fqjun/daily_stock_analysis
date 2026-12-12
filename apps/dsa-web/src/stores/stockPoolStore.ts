@@ -40,6 +40,14 @@ type CompletedTaskSelectionIntent = {
   selectedReportId: number | undefined;
 };
 
+type SubmittedReport = {
+  taskId?: string;
+  manualSelectionSeq: number;
+  completedBeforeAcceptance: Set<string>;
+  loading: boolean;
+  shown: boolean;
+};
+
 let reportRequestSeq = 0;
 let analyzeRequestSeq = 0;
 let historyRequestSeq = 0;
@@ -50,6 +58,7 @@ let activeTaskRequestSeq = 0;
 let activeTaskLocalRevision = 0;
 let manualSelectionRequestSeq = 0;
 let manualSelectionRequestId = 0;
+let submittedReport: SubmittedReport | undefined;
 const dismissedTaskIds = new Set<string>();
 const activeTaskRevisions = new Map<string, number>();
 const pendingCompletedTaskSelectionKeys = new Map<string, CompletedTaskSelectionIntent>();
@@ -242,7 +251,7 @@ export interface StockPoolState {
   submitAnalysis: (options?: SubmitAnalysisOptions) => Promise<void>;
   setNotify: (notify: boolean) => void;
   syncTaskCreated: (task: TaskInfo) => void;
-  syncTaskUpdated: (task: TaskInfo) => void;
+  syncTaskUpdated: (task: TaskInfo) => Promise<void>;
   syncTaskFailed: (task: TaskInfo) => void;
   refreshActiveTasks: () => Promise<void>;
   removeTask: (taskId: string) => void;
@@ -378,6 +387,47 @@ function normalizeSelectedReport(report: AnalysisReport): AnalysisReport {
       stockCode: MARKET_REVIEW_HISTORY_CODE,
     },
   };
+}
+
+async function showSubmittedReport(
+  taskId: string,
+  get: () => StockPoolState,
+  set: (partial: Partial<StockPoolState>) => void,
+): Promise<void> {
+  const submission = submittedReport;
+  if (
+    submission?.taskId !== taskId ||
+    submission.loading ||
+    submission.shown ||
+    submission.manualSelectionSeq !== manualSelectionRequestSeq ||
+    manualSelectionRequestId !== 0
+  ) {
+    return;
+  }
+
+  submission.loading = true;
+  try {
+    const report = normalizeSelectedReport(await historyApi.getDetail(taskId));
+    if (
+      submission !== submittedReport ||
+      submission.manualSelectionSeq !== manualSelectionRequestSeq ||
+      manualSelectionRequestId !== 0 ||
+      report.meta.queryId !== taskId ||
+      report.meta.id == null ||
+      report.meta.reportType === 'market_review'
+    ) {
+      return;
+    }
+
+    submission.shown = true;
+    reportRequestSeq += 1;
+    get().closeHistoryTrend();
+    set({ selectedReport: report, error: null, isLoadingReport: false, markdownDrawerOpen: false });
+  } catch {
+    // The report can become available on the next history refresh.
+  } finally {
+    submission.loading = false;
+  }
 }
 
 function normalizeStockCodeKey(
@@ -645,9 +695,17 @@ async function fetchHistory(
     });
 
     if (reset) {
+      const submission = submittedReport;
       const latestCompletedTaskItem = consumeCompletedTaskSelection(response.items, get().selectedReport);
       const selectedReport = get().selectedReport;
-      if (latestCompletedTaskItem && latestCompletedTaskItem.id !== selectedReport?.meta.id) {
+      if (
+        submission?.taskId &&
+        !submission.shown &&
+        submission.manualSelectionSeq === manualSelectionRequestSeq &&
+        response.items.some((item) => item.queryId === submission.taskId)
+      ) {
+        await showSubmittedReport(submission.taskId, get, set);
+      } else if (latestCompletedTaskItem && latestCompletedTaskItem.id !== selectedReport?.meta.id) {
         await get().selectHistoryItem(latestCompletedTaskItem.id, false);
       } else if (autoSelectFirst && response.items.length > 0 && !selectedReport) {
         await get().selectHistoryItem(response.items[0].id, false);
@@ -805,11 +863,14 @@ export const useStockPoolStore = create<StockPoolState>((set, get) => ({
   },
 
   refreshHistoryForCompletedTask: async (task) => {
+    const isLocalSubmission = submittedReport?.taskId === task.taskId
+      || submittedReport?.completedBeforeAcceptance.has(task.taskId);
+    const selectLatest = task.reportType !== 'market_review' && !isLocalSubmission;
     await fetchHistory(get, set, {
       reset: true,
       silent: true,
-      selectLatestForStockCode: task.reportType === 'market_review' ? undefined : task.stockCode,
-      selectLatestForStockAssetType: task.reportType === 'market_review' ? null : (task.assetType ?? null),
+      selectLatestForStockCode: selectLatest ? task.stockCode : undefined,
+      selectLatestForStockAssetType: selectLatest ? (task.assetType ?? null) : null,
     });
   },
 
@@ -1068,8 +1129,15 @@ export const useStockPoolStore = create<StockPoolState>((set, get) => ({
     });
 
     const requestId = ++analyzeRequestSeq;
+    const submission: SubmittedReport = {
+      manualSelectionSeq: manualSelectionRequestSeq,
+      completedBeforeAcceptance: new Set(),
+      loading: false,
+      shown: false,
+    };
+    submittedReport = submission;
     try {
-      await analysisApi.analyzeAsync({
+      const accepted = await analysisApi.analyzeAsync({
         stockCode: normalizedStockCode,
         reportType: 'detailed',
         stockName,
@@ -1085,6 +1153,20 @@ export const useStockPoolStore = create<StockPoolState>((set, get) => ({
         return;
       }
 
+      if (submittedReport === submission) {
+        if (accepted && 'taskId' in accepted) {
+          submission.taskId = accepted.taskId;
+          const completed = submission.completedBeforeAcceptance.has(accepted.taskId)
+            || get().historyItems.some((item) => item.queryId === accepted.taskId);
+          submission.completedBeforeAcceptance.clear();
+          if (completed) {
+            void showSubmittedReport(accepted.taskId, get, set);
+          }
+        } else {
+          submittedReport = undefined;
+        }
+      }
+
       set({
         query: '',
         selectionSource: 'manual',
@@ -1092,6 +1174,9 @@ export const useStockPoolStore = create<StockPoolState>((set, get) => ({
     } catch (error) {
       if (requestId !== analyzeRequestSeq) {
         return;
+      }
+      if (submittedReport === submission) {
+        submittedReport = undefined;
       }
 
       if (error instanceof DuplicateTaskError) {
@@ -1119,7 +1204,7 @@ export const useStockPoolStore = create<StockPoolState>((set, get) => ({
     set({ activeTasks: [...get().activeTasks, task] });
   },
 
-  syncTaskUpdated: (task) => {
+  syncTaskUpdated: async (task) => {
     if (dismissedTaskIds.has(task.taskId)) {
       return;
     }
@@ -1127,19 +1212,33 @@ export const useStockPoolStore = create<StockPoolState>((set, get) => ({
     const index = currentTasks.findIndex((item) => item.taskId === task.taskId);
     if (index >= 0) {
       const merged = mergeTaskUpdate(currentTasks[index], task, { incomingMayBeStale: false });
-      if (merged === currentTasks[index]) {
+      if (merged !== currentTasks[index]) {
+        const nextTasks = [...currentTasks];
+        nextTasks[index] = merged;
+        activeTaskLocalRevision += 1;
+        activeTaskRevisions.set(task.taskId, activeTaskLocalRevision);
+        set({ activeTasks: nextTasks });
+      }
+      if (merged.status !== 'completed') {
         return;
       }
-      const nextTasks = [...currentTasks];
-      nextTasks[index] = merged;
-      activeTaskLocalRevision += 1;
-      activeTaskRevisions.set(task.taskId, activeTaskLocalRevision);
-      set({ activeTasks: nextTasks });
+    }
+
+    if (task.status !== 'completed' || task.reportType === 'market_review' || !submittedReport) {
+      return;
+    }
+    if (submittedReport.taskId === undefined) {
+      submittedReport.completedBeforeAcceptance.add(task.taskId);
+    } else {
+      await showSubmittedReport(task.taskId, get, set);
     }
   },
 
   syncTaskFailed: (task) => {
-    get().syncTaskUpdated(task);
+    if (submittedReport?.taskId === task.taskId) {
+      submittedReport = undefined;
+    }
+    void get().syncTaskUpdated(task);
     const error = task.error
       ? getParsedApiError(task.error)
       : createLocalizedParsedApiError((language) => getParsedApiError(
@@ -1230,13 +1329,14 @@ export const useStockPoolStore = create<StockPoolState>((set, get) => ({
     historyRequestSeq += 1;
     marketReviewHistoryRequestSeq += 1;
     stockHistoryRequestSeq += 1;
-    reportRequestSeq = 0;
-    analyzeRequestSeq = 0;
+    reportRequestSeq += 1;
+    analyzeRequestSeq += 1;
     manualSelectionRequestSeq = 0;
     manualSelectionRequestId = 0;
     stockBarRequestSeq += 1;
     activeTaskRequestSeq += 1;
     activeTaskLocalRevision += 1;
+    submittedReport = undefined;
     dismissedTaskIds.clear();
     activeTaskRevisions.clear();
     pendingCompletedTaskSelectionKeys.clear();

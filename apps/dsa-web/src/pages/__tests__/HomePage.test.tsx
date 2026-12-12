@@ -3946,8 +3946,9 @@ describe('HomePage', () => {
     await waitFor(() => {
       expect(screen.queryByText('暂无更多同股历史分析')).not.toBeInTheDocument();
     });
-    // issue #1661：历史区已由日期回看面板承载（StockBar 行内“2次”计数不再渲染）
     expect(screen.getByTestId('daily-history-panel')).toBeInTheDocument();
+    const historyRow = await screen.findByRole('row', { name: /继续观察买点.*查看报告/ });
+    expect(historyRow.closest('tbody')?.rows).toHaveLength(1);
 
     const historyCalls = vi.mocked(historyApi.getList).mock.calls.filter((call) => call[0]?.stockCode === '600519');
     expect(historyCalls).toHaveLength(3);
@@ -4309,7 +4310,7 @@ describe('HomePage', () => {
         createdAt: '2026-03-18T08:00:00Z',
       }],
     });
-    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => {
+    vi.mocked(historyApi.getDetail).mockImplementation((recordId) => {
       if (recordId === 2) {
         return Promise.resolve(marketReviewHistoryReport);
       }
@@ -4540,10 +4541,10 @@ describe('HomePage', () => {
         ],
       });
     });
-    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => (
+    vi.mocked(historyApi.getDetail).mockImplementation((recordId) => (
       recordId === 22
         ? Promise.resolve(tencentReport)
-        : Promise.resolve({ ...historyReport, meta: { ...historyReport.meta, id: recordId } })
+        : Promise.resolve({ ...historyReport, meta: { ...historyReport.meta, id: Number(recordId) } })
     ));
 
     // Bare 5-digit "00700" canonicalizes to "HK00700" and must select record 22 over first item 10.
@@ -4661,7 +4662,7 @@ describe('HomePage', () => {
         ],
       });
     });
-    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => (
+    vi.mocked(historyApi.getDetail).mockImplementation((recordId) => (
       recordId === 32 ? Promise.resolve(indexReport) : Promise.resolve(sameCodeStockReport)
     ));
 
@@ -4758,7 +4759,7 @@ describe('HomePage', () => {
         ],
       });
     });
-    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => (
+    vi.mocked(historyApi.getDetail).mockImplementation((recordId) => (
       recordId === 41 ? Promise.resolve(stock000016Report) : Promise.resolve(otherReport)
     ));
 
@@ -4855,7 +4856,7 @@ describe('HomePage', () => {
         ],
       });
     });
-    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => {
+    vi.mocked(historyApi.getDetail).mockImplementation((recordId) => {
       if (recordId === 102) {
         return new Promise((resolve) => {
           resolveTslaDetail = resolve;
@@ -4987,7 +4988,7 @@ describe('HomePage', () => {
         items: [{ ...historyItem, id: 201, stockCode: '600519', stockName: '贵州茅台' }],
       });
     });
-    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => {
+    vi.mocked(historyApi.getDetail).mockImplementation((recordId) => {
       if (recordId === 202) return Promise.resolve(trendReport);
       if (recordId === 203) return Promise.resolve(deepLinkReport);
       return Promise.resolve(initialReport);
@@ -5162,10 +5163,10 @@ describe('HomePage', () => {
         items: [{ ...historyItem, id: 300, stockCode: '600519', stockName: '贵州茅台' }],
       });
     });
-    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => {
+    vi.mocked(historyApi.getDetail).mockImplementation((recordId) => {
       if (recordId === 301) return Promise.resolve(staleAaplReport);
       if (recordId === 302) return Promise.resolve(freshAaplReport);
-      return Promise.resolve({ ...historyReport, meta: { ...historyReport.meta, id: recordId } });
+      return Promise.resolve({ ...historyReport, meta: { ...historyReport.meta, id: Number(recordId) } });
     });
 
     const { unmount } = render(

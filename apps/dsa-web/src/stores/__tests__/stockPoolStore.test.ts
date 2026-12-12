@@ -6,6 +6,7 @@ import type {
   AnalysisReport,
   HistoryListResponse,
   StockBarResponse,
+  TaskAccepted,
   TaskInfo,
   TaskListResponse,
 } from '../../types/analysis';
@@ -85,6 +86,14 @@ const marketReviewHistoryReport = {
     reportType: 'market_review' as const,
   },
 };
+
+function completedReport(taskId = 'task-1'): AnalysisReport {
+  return {
+    ...historyReport,
+    meta: { ...historyReport.meta, id: 2, queryId: taskId },
+    details: { marketDataEvidence: [{ tool: 'get_archived_security_snapshot', status: 'ok', source: 'tdx' }] },
+  };
+}
 
 function createTask(overrides: Partial<TaskInfo> = {}): TaskInfo {
   return {
@@ -505,6 +514,98 @@ describe('stockPoolStore', () => {
     expect(state.historyItems[0].id).toBe(2);
     expect(state.selectedReport?.meta.id).toBe(2);
     expect(state.selectedReport?.meta.stockCode).toBe('AAPL');
+  });
+
+  it.each([null, historyReport])('opens the completed local task report with previous report %j', async (previous) => {
+    useStockPoolStore.setState({ selectedReport: previous });
+    vi.mocked(analysisApi.analyzeAsync).mockResolvedValue({ taskId: 'task-1', status: 'pending' });
+    const report = completedReport();
+    vi.mocked(historyApi.getDetail).mockResolvedValue(report);
+    const store = useStockPoolStore.getState();
+
+    await store.submitAnalysis({ stockCode: '600519' });
+    const event = createTask({ status: 'completed' });
+    await Promise.all([store.syncTaskUpdated(event), store.syncTaskUpdated(event)]);
+
+    expect(historyApi.getDetail).toHaveBeenCalledExactlyOnceWith('task-1');
+    expect(useStockPoolStore.getState().selectedReport).toEqual(report);
+  });
+
+  it('retains a history report chosen while the current archive request is pending', async () => {
+    vi.mocked(analysisApi.analyzeAsync).mockResolvedValue({ taskId: 'task-1', status: 'pending' });
+    const pending = createDeferred<AnalysisReport>();
+    vi.mocked(historyApi.getDetail).mockReturnValueOnce(pending.promise).mockResolvedValueOnce(historyReport);
+    const store = useStockPoolStore.getState();
+
+    await store.submitAnalysis({ stockCode: '600519' });
+    const event = createTask({ status: 'completed' });
+    const loading = store.syncTaskUpdated(event);
+    await store.selectHistoryItem(1);
+    pending.resolve(completedReport());
+    await loading;
+
+    vi.mocked(historyApi.getList).mockResolvedValue({
+      items: [{ ...historyItem, id: 2, queryId: 'task-1' }], total: 1, page: 1, limit: 20,
+    });
+    await store.refreshHistoryForCompletedTask(event);
+
+    expect(historyApi.getDetail).toHaveBeenCalledTimes(2);
+    expect(historyApi.getDetail).toHaveBeenNthCalledWith(1, 'task-1');
+    expect(historyApi.getDetail).toHaveBeenNthCalledWith(2, 1);
+    expect(useStockPoolStore.getState().selectedReport).toEqual(historyReport);
+  });
+
+  it('keeps the latest local submission eligible and ignores earlier and other-client completions', async () => {
+    useStockPoolStore.setState({ selectedReport: historyReport });
+    vi.mocked(analysisApi.analyzeAsync)
+      .mockResolvedValueOnce({ taskId: 'old-local', status: 'pending' })
+      .mockResolvedValueOnce({ taskId: 'new-local', status: 'pending' });
+    const report = completedReport('new-local');
+    vi.mocked(historyApi.getDetail).mockResolvedValue(report);
+    const store = useStockPoolStore.getState();
+
+    await store.submitAnalysis({ stockCode: '600519' });
+    await store.submitAnalysis({ stockCode: '600519' });
+    await store.syncTaskUpdated(createTask({ taskId: 'old-local', status: 'completed' }));
+    await store.syncTaskUpdated(createTask({ taskId: 'external', status: 'completed' }));
+    expect(historyApi.getDetail).not.toHaveBeenCalled();
+    expect(useStockPoolStore.getState().selectedReport).toEqual(historyReport);
+
+    await store.syncTaskUpdated(createTask({ taskId: 'new-local', status: 'completed' }));
+    expect(historyApi.getDetail).toHaveBeenCalledExactlyOnceWith('new-local');
+    expect(useStockPoolStore.getState().selectedReport).toEqual(report);
+  });
+
+  it('uses the task acknowledgement to match a completion received before the POST response', async () => {
+    const accepted = createDeferred<TaskAccepted>();
+    vi.mocked(analysisApi.analyzeAsync).mockReturnValue(accepted.promise);
+    const report = completedReport();
+    vi.mocked(historyApi.getDetail).mockResolvedValue(report);
+    const store = useStockPoolStore.getState();
+
+    const submitting = store.submitAnalysis({ stockCode: '600519' });
+    await store.syncTaskUpdated(createTask({ status: 'completed' }));
+    expect(historyApi.getDetail).not.toHaveBeenCalled();
+    accepted.resolve({ taskId: 'task-1', status: 'pending' });
+    await submitting;
+
+    expect(historyApi.getDetail).toHaveBeenCalledExactlyOnceWith('task-1');
+    expect(useStockPoolStore.getState().selectedReport).toEqual(report);
+  });
+
+  it('matches an archive discovered in a history refresh when the completion event was missed', async () => {
+    vi.mocked(analysisApi.analyzeAsync).mockResolvedValue({ taskId: 'task-1', status: 'pending' });
+    vi.mocked(historyApi.getList).mockResolvedValue({
+      items: [historyItem, { ...historyItem, id: 2, queryId: 'task-1' }], total: 2, page: 1, limit: 20,
+    });
+    vi.mocked(historyApi.getDetail).mockResolvedValue(completedReport());
+    const store = useStockPoolStore.getState();
+
+    await store.submitAnalysis({ stockCode: '600519' });
+    await store.refreshHistory(true);
+
+    expect(historyApi.getDetail).toHaveBeenCalledExactlyOnceWith('task-1');
+    expect(useStockPoolStore.getState().selectedReport?.meta.id).toBe(2);
   });
 
   it('surfaces duplicate task errors without replacing the dashboard error state', async () => {
