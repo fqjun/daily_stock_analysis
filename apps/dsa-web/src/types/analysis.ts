@@ -423,6 +423,7 @@ export interface MarketDataEvidence {
   security?: string | null;
   source?: string | null;
   mode?: string | null;
+  basis?: string | null;
   dataTime?: string | null;
   observedAt?: string | null;
   requestedDate?: string | null;

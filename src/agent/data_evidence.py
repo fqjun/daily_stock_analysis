@@ -11,16 +11,23 @@ _LABELS = {
     "get_daily_history": ("历史日线", "Daily bars"),
     "get_archived_security_snapshot": ("单证券盘后归档", "Archived security"),
     "get_postclose_market_session": ("市场盘后归档", "Archived market session"),
+    "get_active_turnover_session": ("活跃流通市值", "Active tradable capitalization"),
+    "get_archived_dividend_spread": ("红利股债利差", "Dividend yield spread"),
+    "get_archived_etf_snapshot": ("ETF份额与净值", "ETF shares and NAV"),
+    "get_margin_data": ("\u878d\u8d44\u878d\u5238", "Margin trading"),
     "get_capital_flow": ("个股资金流", "Stock capital flow"),
     "get_historical_minute_bars": ("历史分钟线", "Historical minute bars"),
     "get_valuation_history": ("历史估值", "Historical valuation"),
     "get_quarterly_financial_indicators": ("季度财务指标", "Quarterly financial indicators"),
     "search_stock_news": ("资讯检索", "News search"),
 }
-_DISPLAY_FIELDS = ("security", "status", "source", "mode", "data_time", "price_unit", "volume_unit",
-                   "amount_unit", "adjustment", "reason", "observed_at", "requested_date", "requested_cutoff",
+_DISPLAY_FIELDS = ("security", "status", "source", "mode", "basis", "data_time", "price_unit", "volume_unit",
+                   "amount_unit", "yield_unit", "spread_unit", "shares_unit", "shares_display_increment", "nav_unit",
+                   "estimated_net_assets_unit",
+                   "adjustment", "reason", "observed_at", "shares_observed_at", "nav_observed_at", "archive_sha256",
+                   "requested_date", "requested_cutoff",
                    "cache", "fallback_reason")
-_TIMES = {"data_time", "observed_at", "requested_date", "requested_cutoff"}
+_TIMES = {"data_time", "observed_at", "requested_date", "requested_cutoff", "shares_observed_at", "nav_observed_at"}
 
 
 def _token(value):
@@ -46,16 +53,36 @@ def _dict(value):
 def _evidence(tool, data):
     stock_flow = tool == "get_capital_flow"
     archived = tool == "get_archived_security_snapshot"
-    market_session = tool == "get_postclose_market_session"
+    archived_valuation = tool == "get_valuation_history" and data.get("basis") == "native_close_archive"
+    active_turnover = tool == "get_active_turnover_session"
+    dividend_spread = tool == "get_archived_dividend_spread"
+    etf_snapshot = tool == "get_archived_etf_snapshot"
+    market_session = tool == "get_postclose_market_session" or active_turnover or dividend_spread or etf_snapshot
+    market_pb = tool == "get_postclose_market_session" and data.get("basis") in ("market_pb", "market_pb_monthly")
+    market_cap = tool == "get_postclose_market_session" and data.get("basis") in ("exchange_year_end_cap", "float_cap_turnover")
+    breadth = tool == "get_postclose_market_session" and data.get("basis") == "right_side_breadth"
+    dated_market_session = market_pb or market_cap or breadth or dividend_spread or etf_snapshot or (
+        tool == "get_postclose_market_session" and (
+            data.get("basis") == "industry_concentration"
+            or (data.get("basis") == "postclose" and data.get("as_of") is not None)
+        )
+    )
     bar = _dict(data.get("bar"))
     metadata = _dict(data.get("market_data"))
     units = _dict(bar.get("units") or data.get("units") or metadata.get("units"))
     observed = _iso(data.get("package_ingested_at") or data.get("fetched_at") or metadata.get("fetched_at"))
     actual = _iso(data.get("as_of") or data.get("trade_date") or data.get("data_end")
                   or data.get("report_period") or data.get("actual_end"))
+    if active_turnover or dated_market_session:
+        observed = _iso(data.get("known_at"))
+    if archived_valuation:
+        observed = _iso(data.get("known_at"))
+        actual = _iso(data.get("data_end")) if observed else None
     if archived or market_session:
         # A requested date or cutoff is input. It cannot timestamp missing data.
         has_observation = data.get("package_sha256") if market_session else data.get("observation")
+        if market_pb or market_cap or breadth or dividend_spread or etf_snapshot:
+            has_observation = observed
         actual = _iso(data.get("date")) if has_observation else None
         if archived and data.get("mode") == "historical_status" and data.get("reason") == "security_status_only":
             observed = _iso(data.get("status_known_at"))
@@ -80,8 +107,17 @@ def _evidence(tool, data):
     diagnostics = _dict(data.get("stock_flow_diagnostics")) if stock_flow else {}
     reason = _token(data.get("reason") or diagnostics.get("reason"))
     if archived:
-        suspension = _dict(_dict(data.get("verified_master")).get("suspended"))
-        if suspension.get("status") == "known" and suspension.get("value") is True:
+        master = _dict(data.get("verified_master"))
+        listing = _dict(master.get("listed"))
+        suspension = _dict(master.get("suspended"))
+        if listing.get("status") == "known" and listing.get("value") is False:
+            observed = _iso(listing.get("known_at")) or observed
+            if _dict(data.get("observation")).get("trade_observation") == "traded":
+                status, reason = "conflict", "listing_status_trade_conflict"
+            else:
+                reason = "confirmed_not_listed"
+        elif suspension.get("status") == "known" and suspension.get("value") is True:
+            observed = _iso(suspension.get("known_at")) or observed
             if _dict(data.get("observation")).get("trade_observation") == "traded":
                 status, reason = "conflict", "suspension_trade_conflict"
             else:
@@ -102,16 +138,33 @@ def _evidence(tool, data):
     if tool == "get_realtime_quote" and status == "ok" and not actual:
         mode, reason = "snapshot", "timestamp_unverified"
 
+    etf_sources = _dict(data.get("sources")) if etf_snapshot else {}
     return {k: v for k, v in {
         "tool": tool, "status": status, "source": _token(source),
         "security": _token(data.get("stock_code") or data.get("code") or data.get("security_code")),
-        "mode": mode, "data_time": actual, "observed_at": observed,
-        "requested_date": _iso(data.get("date")) if archived or market_session else None,
-        "requested_cutoff": _iso(data.get("as_of")) if archived else None,
+        "mode": mode, "basis": _token(data.get("basis")) if (
+            market_pb or market_cap or dividend_spread or archived_valuation
+        ) else None,
+        "data_time": actual, "observed_at": observed,
+        "requested_date": (_iso(data.get("date")) if archived or market_session else
+                           _iso(data.get("end_date")) if archived_valuation else
+                           _iso(data.get("requested_date")) if tool == "get_margin_data" else None),
+        "requested_cutoff": _iso(data.get("as_of")) if (
+            archived or active_turnover or dated_market_session or archived_valuation
+        ) else None,
         "price_unit": _token(units.get("price") or data.get("close_unit")),
         "volume_unit": _token(units.get("volume") or data.get("volume_unit")),
-        "amount_unit": _token(units.get("amount") or data.get("amount_unit")
+        "amount_unit": _token(units.get("amount") or units.get("capitalization") or data.get("amount_unit")
                               or ("CNY" if market_session and data.get("amount_cny") is not None else None)),
+        "yield_unit": _token(units.get("yield")) if dividend_spread else None,
+        "spread_unit": _token(units.get("spread")) if dividend_spread else None,
+        "shares_unit": _token(units.get("shares")) if etf_snapshot else None,
+        "shares_display_increment": _token(str(data.get("shares_display_increment", ""))) if etf_snapshot else None,
+        "nav_unit": _token(units.get("nav")) if etf_snapshot else None,
+        "estimated_net_assets_unit": _token(units.get("estimated_net_assets")) if etf_snapshot else None,
+        "shares_observed_at": _iso(_dict(etf_sources.get("shares")).get("observed_at")),
+        "nav_observed_at": _iso(_dict(etf_sources.get("nav")).get("observed_at")),
+        "archive_sha256": _token(data.get("archive_sha256")) if etf_snapshot else None,
         "adjustment": _token(bar.get("adjustment") or data.get("adjustment")
                              or data.get("price_adjustment") or metadata.get("adjustment")),
         "reason": reason, "cache": cache,

@@ -314,19 +314,20 @@ def _handle_get_realtime_quote(stock_code: str) -> dict:
         "volume_unit": getattr(quote, "volume_unit", None),
         "amount_unit": getattr(quote, "amount_unit", None),
         **({"provenance": quote.provenance} if getattr(quote, "provenance", None) else {}),
+        **({"close_unit": "points"} if (getattr(quote, "provenance", None) or {}).get("instrument_type") == "index" else {}),
     }
 
 
 get_realtime_quote_tool = ToolDefinition(
     name="get_realtime_quote",
-    description="Get real-time stock quote including price, change%, volume ratio, "
-                "turnover rate, PE, PB, market cap and the provider's quote time when available. "
+    description="Get an equity quote or an exchange-qualified SH/SZ index snapshot when enabled. "
+                "Equity valuation and turnover fields are optional. Index prices are in points. "
                 "A snapshot with no verified time must not be described as current.",
     parameters=[
         ToolParameter(
             name="stock_code",
             type="string",
-            description="Stock code, e.g., '600519' (A-share), 'AAPL' (US), 'hk00700' (HK)",
+            description="Security code, e.g., '600519', '000300.SH' (CSI 300), 'AAPL', or 'hk00700'.",
         ),
     ],
     handler=_handle_get_realtime_quote,
@@ -805,11 +806,12 @@ ALL_DATA_TOOLS.append(get_capital_flow_tool)
 # get_margin_data
 # ============================================================
 
-def _handle_get_margin_data(stock_code: str) -> dict:
+def _handle_get_margin_data(stock_code: str, trade_date: str = None) -> dict:
     """Get margin trading (融资融券) data for a stock."""
     manager = _get_fetcher_manager()
     try:
-        ctx = manager.get_margin_context(stock_code)
+        ctx = (manager.get_margin_context(stock_code) if trade_date is None
+               else manager.get_margin_context(stock_code, trade_date=trade_date))
     except Exception as exc:
         logger.warning("get_margin_data failed for %s: %s", stock_code, exc)
         return {
@@ -819,18 +821,26 @@ def _handle_get_margin_data(stock_code: str) -> dict:
         }
 
     status = ctx.get("status", "not_supported")
-    if status == "not_supported":
+    if status == "not_supported" and trade_date is None:
         return {
             "stock_code": stock_code,
             "status": "not_supported",
-            "note": "Margin trading data is only available for A-share stocks (not ETFs/indices).",
+            "note": "The undated margin lookup supports A-share stocks.",
         }
 
     data = ctx.get("data", {})
     margin = data.get("margin") or {}
     errors = ctx.get("errors") or []
+    dated = {k: data[k] for k in ("requested_date", "trade_date", "source", "source_url", "fetched_at", "market",
+                                   "mode", "units", "security_type", "reason", "http_status", "exception_type",
+                                   "cooldown_until_epoch", "request_count", "shared_failure_replayed",
+                                   "shared_cache", "workbook_sha256") if k in data}
+    if trade_date is not None:
+        dated.update(source_chain=ctx.get("source_chain") or [],
+                     **{k: margin.get(k) for k in ("rzche", "rqyl", "rqchl")})
 
     return {
+        **dated,
         "stock_code": stock_code,
         "status": status,
         "rzye": margin.get("rzye"),       # 融资余额
@@ -849,17 +859,22 @@ get_margin_data_tool = ToolDefinition(
         "Returns margin buying balance (融资余额), short selling balance (融券余额), "
         "total margin balance (融资融券余额), margin buying amount (融资买入额), "
         "and short selling volume (融券卖出量). "
-        "Only supported for A-share individual stocks (not ETFs, indices, HK, or US stocks)."
+        "For an exchange-published historical observation, pass trade_date and a market-qualified code "
+        "(600519.SH or 159915.SZ). This route supports eligible Shanghai and Shenzhen A-shares and ETFs "
+        "with the corresponding optional exchange capability. Missing fields remain null. "
+        "The undated route supports A-share stocks."
     ),
     parameters=[
         ToolParameter(
             name="stock_code",
             type="string",
-            description="A-share stock code, e.g., '600519'",
+            description="A-share code or, for a dated query, exchange-qualified stock or ETF code",
         ),
+        ToolParameter("trade_date", "string", "Optional historical trade date (YYYY-MM-DD)", required=False),
     ],
     handler=_handle_get_margin_data,
     category="data",
+    policy=replace(_MARKET_DATA_CACHE_POLICY, supported_asset_types=("stock",)),
 )
 
 
@@ -895,9 +910,13 @@ get_quarterly_financial_indicators_tool = ToolDefinition(
 )
 
 
-def _handle_get_valuation_history(stock_code: str, start_date: str, end_date: str) -> dict:
+def _handle_get_valuation_history(stock_code: str, start_date: str, end_date: str,
+                                  as_of: Optional[str] = None) -> dict:
     try:
-        return _get_fetcher_manager().get_valuation_history(stock_code, start_date, end_date)
+        manager = _get_fetcher_manager()
+        if as_of is not None:
+            return manager.get_valuation_history(stock_code, start_date, end_date, as_of=as_of)
+        return manager.get_valuation_history(stock_code, start_date, end_date)
     except Exception as exc:
         logger.warning("BaoStock valuation lookup failed for %s (%s)", stock_code, type(exc).__name__)
         return {"stock_code": stock_code, "status": getattr(exc, "status", "error"),
@@ -911,12 +930,16 @@ get_valuation_history_tool = ToolDefinition(
         "over an inclusive window of up to 92 calendar days. Returns unadjusted closes, actual trading dates, "
         "units, missing field counts and the original collection time. Use actual data dates when citing it. "
         "The latest provider revision is returned and may differ from values known on each historical date. "
+        "With as_of, use the local end-of-day archive for one exact date (same start and end). The result "
+        "requires an observation collected by that timezone-aware cutoff and makes no provider request. "
         "Requires the optional local baostock_valuation_history workspace capability."
     ),
     parameters=[
         ToolParameter("stock_code", "string", "Market-qualified A-share code, e.g. '600519.SH'"),
         ToolParameter("start_date", "string", "First date (YYYY-MM-DD, inclusive)"),
         ToolParameter("end_date", "string", "Last date (YYYY-MM-DD, inclusive, before today in China)"),
+        ToolParameter("as_of", "string", "Optional archive cutoff, e.g. 2026-12-06T17:00:00+08:00",
+                      required=False),
     ],
     handler=_handle_get_valuation_history,
     category="data",
@@ -975,7 +998,7 @@ def _handle_get_archived_security_snapshot(stock_code: str, trade_date: str, as_
 get_archived_security_snapshot_tool = ToolDefinition(
     name="get_archived_security_snapshot",
     description=(
-        "Read dated security evidence from local TDX, issuer disclosures and archived BaoStock flags. "
+        "Read dated evidence from TDX, issuer disclosures, exchange yearbooks and archived BaoStock flags. "
         "Returns unadjusted OHLC, reference close and units when a trade is verified, plus date-effective "
         "master facts and exact A-share capitalization where known. Use the reported observation date "
         "and evidence availability time. A historical_status partial result contains dated status evidence "

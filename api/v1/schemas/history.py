@@ -293,6 +293,7 @@ class MarketDataEvidence(BaseModel):
     security: Optional[str] = None
     source: Optional[str] = None
     mode: Optional[str] = None
+    basis: Optional[str] = None
     data_time: Optional[str] = None
     observed_at: Optional[str] = None
     requested_date: Optional[str] = None

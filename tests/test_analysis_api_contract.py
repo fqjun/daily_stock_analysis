@@ -2186,7 +2186,10 @@ class AnalysisApiContractTestCase(unittest.TestCase):
         db = MagicMock()
         db.get_analysis_history.return_value = [record]
         db.get_latest_fundamental_snapshot.return_value = None
-        with patch("api.v1.endpoints.analysis.get_task_queue", return_value=queue), patch("src.storage.DatabaseManager.get_instance", return_value=db):
+        with (
+            patch("api.v1.endpoints.analysis.get_task_queue", return_value=queue),
+            patch("src.storage.DatabaseManager.get_instance", return_value=db),
+        ):
             result = get_analysis_status("evidence")
 
         evidence, = result.result.report["details"]["market_data_evidence"]

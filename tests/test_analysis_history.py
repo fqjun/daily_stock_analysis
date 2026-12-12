@@ -1479,6 +1479,52 @@ class AnalysisHistoryTestCase(unittest.TestCase):
         self.assertEqual(payload["meta"]["current_price"], 300.0)
         self.assertIsNone(payload["meta"]["change_pct"])
 
+    @patch("src.auth.is_auth_enabled", return_value=False)
+    def test_history_api_roundtrips_real_archived_security_evidence(self, mock_auth) -> None:
+        if TestClient is None or create_app is None:
+            self.skipTest("FastAPI is not installed in this test environment")
+        try:
+            from stock_data_shared.security_history import archived_security
+        except ModuleNotFoundError as exc:
+            if exc.name != "stock_data_shared":
+                raise
+            self.skipTest("shared stock-data workspace is unavailable")
+        from src.agent.data_evidence import attach_market_data_evidence, collect_market_data_evidence
+
+        as_of = "2026-12-06T12:00:00+08:00"
+        observed = archived_security("600190.SH", "2025-07-28", as_of, "a_share")
+        self.assertEqual(observed["verified_master"]["delisting_date"]["value"], "2025-07-25")
+        self.assertIsNone(observed["bar"])
+        rows = collect_market_data_evidence([
+            {"role": "tool", "name": "get_archived_security_snapshot", "content": json.dumps(observed)},
+        ])
+        result = self._build_result()
+        result.code = "600190"
+        result.name = "锦州港"
+        result.dashboard = {}
+        attach_market_data_evidence(result.dashboard, rows)
+        self.assertEqual(self.db.save_analysis_history(result=result, query_id="archived-legal-dates",
+                                                      report_type="simple", news_content="",
+                                                      context_snapshot=None, save_snapshot=False), 1)
+        DatabaseManager.reset_instance()
+
+        static_dir = Path(self._temp_dir.name) / "empty-static"
+        static_dir.mkdir()
+        with (
+            patch.object(Config.get_instance(), "stock_index_remote_update_enabled", False),
+            TestClient(create_app(static_dir=static_dir)) as client,
+        ):
+            detail = client.get("/api/v1/history/archived-legal-dates")
+            markdown = client.get("/api/v1/history/archived-legal-dates/markdown")
+            missing = client.get("/api/v1/history/absent-archived-legal-dates")
+        self.assertEqual((detail.status_code, markdown.status_code, missing.status_code), (200, 200, 404))
+        [evidence] = detail.json()["details"]["market_data_evidence"]
+        self.assertEqual((evidence["data_time"], evidence["mode"], evidence["reason"], evidence["requested_cutoff"]),
+                         ("2025-07-28", "historical_status", "confirmed_not_listed", as_of))
+        self.assertIsNone(evidence["price_unit"])
+        self.assertIsNone(evidence["adjustment"])
+        self.assertIn("confirmed_not_listed", markdown.text)
+
     def test_history_detail_accepts_dict_raw_result(self) -> None:
         """_record_to_detail_dict should handle dict raw_result without json.loads errors."""
         result = self._build_result()

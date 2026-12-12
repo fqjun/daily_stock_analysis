@@ -5,6 +5,7 @@ const tools: Record<string, [string, string]> = {
   get_daily_history: ['历史日线', 'Daily bars'],
   get_archived_security_snapshot: ['单证券盘后归档', 'Archived security'],
   get_postclose_market_session: ['市场盘后归档', 'Archived market session'],
+  get_archived_dividend_spread: ['红利股债利差', 'Dividend yield spread'],
   get_capital_flow: ['个股资金流', 'Stock capital flow'],
   get_historical_minute_bars: ['历史分钟线', 'Historical minute bars'],
   get_valuation_history: ['历史估值', 'Historical valuation'],
@@ -37,11 +38,23 @@ const modes: Record<string, [string, string]> = {
   delayed: ['延迟', 'Delayed'],
 };
 
+const bases: Record<string, [string, string]> = {
+  exchange_year_end_cap: ['交易所年鉴年末市值集中度', 'Exchange year-end market-cap concentration'],
+  float_cap_turnover: ['换手率推算流通市值集中度', 'Turnover-implied float-cap concentration'],
+  market_pb: ['日度正 PB 中位数', 'Daily median positive P/B'],
+  market_pb_monthly: ['月度 PB 样本', 'Monthly P/B series'],
+  native_close_archive: ['个股日终估值归档', 'Archived closing valuation'],
+  official_dp2: ['中证官方 D/P2', 'Official CSI D/P2'],
+  implied_estimate: ['价格与全收益指数推算', 'Estimate from price and gross-return indices'],
+};
+
 const reasons: Record<string, [string, string]> = {
   after_cutoff: ['归档在查询截止后才取得', 'Archive acquired after the requested cutoff'],
   timestamp_unverified: ['行情时间未验证', 'Quote time is unverified'],
   missing_package: ['该交易日尚无归档', 'No archive for that trading date'],
   date_not_in_postclose_archive: ['该交易日尚无盘后归档', 'No post-close archive for that trading date'],
+  date_not_in_close_archive: ['该交易日尚无估值归档', 'No valuation archive for that trading date'],
+  source_not_observed_by_cutoff: ['截止时尚未取得归档', 'Archive unavailable at the requested cutoff'],
   trade_not_verified: ['归档中未确认成交', 'Archive does not establish a trade'],
 };
 
@@ -59,6 +72,7 @@ export function formatMarketDataEvidence(entry: MarketDataEvidence, locale: 0 | 
     [localized('请求交易日', 'Requested date'), entry.requestedDate],
     [localized('查询截止时间', 'Requested cutoff'), entry.requestedCutoff],
     [localized('数据属性', 'Data mode'), entry.mode && label(modes, entry.mode, locale)],
+    [localized('数据口径', 'Data basis'), entry.basis && label(bases, entry.basis, locale)],
     [localized('价格单位', 'Price unit'), entry.priceUnit],
     [localized('成交量单位', 'Volume unit'), entry.volumeUnit],
     [localized('金额单位', 'Amount unit'), entry.amountUnit],

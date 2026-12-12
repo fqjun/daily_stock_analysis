@@ -381,11 +381,6 @@ def _build_tool_registry(category_timeout_map):
         registry.register(tool_fn)
     from data_provider.shared_workspace import shared_enabled
 
-    if shared_enabled("eastmoney_protection"):
-        from src.agent.tools.data_tools import get_margin_data_tool
-
-        registry.register(get_margin_data_tool)
-
     if shared_enabled("baostock_quarterly"):
         from src.agent.tools.data_tools import get_quarterly_financial_indicators_tool
 
@@ -402,9 +397,15 @@ def _build_tool_registry(category_timeout_map):
         registry.register(get_historical_minute_bars_tool)
 
     if shared_enabled("tdx_postclose_market"):
-        from src.agent.tools.market_tools import get_postclose_market_session_tool
+        from src.agent.tools.market_tools import (
+            get_active_turnover_session_tool, get_archived_dividend_spread_tool,
+            get_archived_etf_snapshot_tool, get_postclose_market_session_tool,
+        )
 
         registry.register(get_postclose_market_session_tool)
+        registry.register(get_active_turnover_session_tool)
+        registry.register(get_archived_dividend_spread_tool)
+        registry.register(get_archived_etf_snapshot_tool)
 
     if shared_enabled("tdx_archived_security"):
         from src.agent.tools.data_tools import get_archived_security_snapshot_tool

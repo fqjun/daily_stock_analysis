@@ -38,8 +38,12 @@ class IntelAgent(BaseAgent):
         "get_capital_flow",
         "get_margin_data",
     ] + fxmacrodata_tool_names()
-    optional_tool_names = ("get_margin_data", "get_postclose_market_session", "get_quarterly_financial_indicators",
-                           "get_valuation_history")
+    optional_tool_names = (
+        "get_postclose_market_session",
+        "get_active_turnover_session",
+        "get_quarterly_financial_indicators",
+        "get_valuation_history",
+    )
 
     def system_prompt(self, ctx: AgentContext) -> str:
         lang = normalize_report_language(ctx.meta.get("report_language", "zh"))
@@ -117,6 +121,7 @@ capital inflow/outflow data and include it in your analysis
 """
         return body + """
 ## Margin Trading Interpretation (A-shares only)
+- For an explicitly requested historical session, pass the trading date to get_margin_data.
 - rzye: margin buying balance
 - rqye: short selling balance
 - rzrqye: combined margin and short selling balance
