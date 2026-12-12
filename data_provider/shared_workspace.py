@@ -17,8 +17,18 @@ def shared_cache_for(capability):
     return workspace_module("stock_data_shared.config").configured_cache(capability)
 
 
+def workspace_root():
+    """Locate the stock workspace for the nested checkout or its task worktree."""
+    checkout_parent = Path(__file__).resolve().parents[2]
+    if checkout_parent.parent.name == "tmp":
+        stock_root = checkout_parent.parent.parent
+        if (stock_root / "stock_data_shared" / "__init__.py").is_file():
+            return stock_root
+    return checkout_parent
+
+
 def workspace_module(name):
-    workspace = str(Path(__file__).resolve().parents[2])
+    workspace = str(workspace_root())
     add_workspace = workspace not in sys.path
     if add_workspace:
         sys.path.insert(0, workspace)

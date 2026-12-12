@@ -41,7 +41,7 @@ from src.services.run_diagnostics import record_provider_run, record_provider_ru
 from src.services.stock_list_parser import AnalysisTarget, ParseStatus, parse_analysis_target
 from .request_budget import (
     ProviderRequestStopped, RequestBudget, check_request_budget, http_restricted,
-    request_budget_exhausted, request_timed_out, restriction_response,
+    named_operation_active, request_budget_exhausted, request_timed_out, restriction_response,
 )
 from .shared_workspace import shared_enabled
 from .fundamental_adapter import AStockDataFundamentalAdapter, AkshareFundamentalAdapter
@@ -363,6 +363,26 @@ _DAILY_REQUEST_BUDGET_SECONDS = 60
 
 class _TerminalTaskError(str):
     """An adapter outcome which must not be retried locally."""
+
+
+def _cash_equity_batch_code(raw_code: str) -> Optional[str]:
+    """Identify the share before looking it up in a bare-code A-share cache."""
+    code = normalize_stock_code(raw_code)
+    if not re.fullmatch(r"[0-9]{6}", code):
+        return None
+    markets = (
+        ("SH", ("600", "601", "603", "605", "688")),
+        ("SZ", ("000", "001", "002", "003", "300", "301", "302")),
+        ("BJ", ("92",)),
+    )
+    for market, prefixes in markets:
+        if not code.startswith(prefixes):
+            continue
+        aliases = (market, "SS") if market == "SH" else (market,)
+        accepted = {code} | {form for tag in aliases for form in (f"{tag}{code}", f"{tag}.{code}", f"{code}.{tag}")}
+        if canonical_stock_code(raw_code) in accepted:
+            return code
+    return None
 
 
 class DataFetchError(Exception):
@@ -1286,6 +1306,9 @@ class DataFetcherManager:
         errors: List[str] = []
         request_start = time.time()
         source_order = self._CN_INDEX_REALTIME_SOURCE_ORDER
+        if named_operation_active():
+            # The other index transports cannot account for requests in a shared operation.
+            source_order = tuple(route for route in source_order if route[1] == "tencent")
 
         for index, (source_name, source_kind) in enumerate(source_order):
             fallback_to = (
@@ -2422,7 +2445,7 @@ class DataFetcherManager:
         批量预取实时行情数据（在分析开始前调用）
         
         策略：
-        1. 检查优先级中是否包含适合预取的数据源（efinance/akshare_em/tushare/tickplus/tickflow）
+        1. 检查优先级中是否包含适合预取的数据源（efinance/akshare_em/tickplus/tickflow）
         2. 如果不包含，跳过预取（新浪/腾讯是单股票查询，无需预取）
         3. 如果自选股数量 >= 5 且使用可预取数据源，则预取填充缓存
         
@@ -2437,6 +2460,7 @@ class DataFetcherManager:
         Returns:
             预取的股票数量（0 表示跳过预取）
         """
+        requested_codes = stock_codes
         # Normalize all codes, preserving explicit index identities
         # (``sh000016`` / ``csi930955``) so the prefetch never degrades an
         # index into the colliding stock bucket (Story 1.5).
@@ -2464,10 +2488,10 @@ class DataFetcherManager:
             return 0
         
         # 检查优先级中是否包含适合批量预取的数据源
-        # efinance/akshare_em/tushare 通过一次调用填充全市场缓存；
+        # efinance/akshare_em 通过一次调用填充全市场缓存；
         # tickplus / tickflow 只预取当前自选股，避免全市场请求。
         priority = config.realtime_source_priority.lower()
-        prefetch_sources = ['efinance', 'akshare_em', 'tushare', 'tickplus', 'tickflow']
+        prefetch_sources = {'efinance', 'akshare_em', 'tickplus', 'tickflow'}
         
         # 如果优先级中前两个都不是可预取数据源，跳过预取
         # 因为新浪/腾讯是单股票查询，不需要预取
@@ -2527,37 +2551,26 @@ class DataFetcherManager:
                 logger.warning("[%s] realtime prefetch failed: %s", fetcher_name, exc)
                 return 0
 
-        try:
-            # 用第一只股票触发全量拉取
-            first_code = stock_codes[0]
-            quote = self.get_realtime_quote(first_code)
-            
-            if quote:
-                logger.info(
-                    "[prefetch] component=realtime_prefetch action=complete status=success "
-                    "stock_count=%d prefetch_source=%s",
-                    len(stock_codes),
-                    prefetch_source,
-                )
-                return len(stock_codes)
-            else:
-                logger.warning(
-                    "[prefetch] component=realtime_prefetch action=complete status=failed "
-                    "stock_count=%d prefetch_source=%s fallback=per_stock",
-                    len(stock_codes),
-                    prefetch_source,
-                )
-                return 0
-                
-        except Exception as e:
-            logger.error(
-                "[prefetch] component=realtime_prefetch action=complete status=error "
-                "stock_count=%d prefetch_source=%s error=%s",
-                len(stock_codes),
-                prefetch_source,
-                e,
-            )
+        candidates = tuple(dict.fromkeys(
+            code for raw in requested_codes if (code := _cash_equity_batch_code(raw))
+        ))
+        if len(candidates) < 5:
             return 0
+
+        batch_fetchers = {"efinance": "EfinanceFetcher", "akshare_em": "AkshareFetcher"}
+        for source in priority_list[:2]:
+            if source not in batch_fetchers:
+                continue
+            fetcher = self._get_fetcher_by_name(batch_fetchers[source], capability="realtime_quote")
+            if not callable(getattr(fetcher, "prefetch_realtime_stock_quotes", None)):
+                continue
+            try:
+                return self._call_fetcher_method(fetcher, "prefetch_realtime_stock_quotes", candidates)
+            except Exception as exc:
+                logger.warning("[prefetch] %s cash equity batch unavailable: %s", source, exc)
+                # Both batch wrappers access Eastmoney. Per-stock routing can use independent sources.
+                return 0
+        return 0
 
     def prefetch_daily_klines(self, stock_codes: List[str], days: int = 30) -> int:
         """Batch-prefetch TickFlow daily K-lines without changing per-stock callers."""
@@ -2903,13 +2916,13 @@ class DataFetcherManager:
         primary_quote = None
         primary_fallback_from: Optional[str] = None
         
-        managed_tencent = shared_enabled("tencent_quote")
+        managed_tencent = shared_enabled("tencent_quote") or named_operation_active()
         eastmoney_restricted = False
         tencent_attempted = False
         for source_index, source in enumerate(source_priority):
             if eastmoney_restricted and source in {"efinance", "akshare_em"}:
                 continue
-            if managed_tencent and source in {"tencent", "akshare_tencent"}:
+            if managed_tencent and source in {"tencent", "akshare_qq"}:
                 if tencent_attempted:
                     continue
                 tencent_attempted = True
@@ -3692,9 +3705,17 @@ class DataFetcherManager:
         logger.info(f"[stock name] batch fetch completed, succeeded {len(result)}/{len(stock_codes)}")
         return result
 
+    def _named_market_fetcher(self):
+        if shared_enabled("eastmoney_protection"):
+            return self._get_fetcher_by_name("EfinanceFetcher", capability="realtime_quote")
+        return None
+
     def get_main_indices(self, region: str = "cn") -> List[Dict[str, Any]]:
         """获取主要指数实时行情（自动切换数据源）"""
-        if region == "cn":
+        named = named_operation_active()
+        if named and region != "cn":
+            return []
+        if region == "cn" and not named:
             tickflow_fetcher = self._get_tickflow_fetcher()
             if tickflow_fetcher is not None:
                 try:
@@ -3705,13 +3726,19 @@ class DataFetcherManager:
                 except Exception as e:
                     logger.warning(f"[TickFlowFetcher] failed to fetch index quotes: {e}")
 
-        for fetcher in self._fetchers:
+        fetchers = (self._named_market_fetcher(),) if named else self._get_fetchers_snapshot()
+        for fetcher in fetchers:
+            if fetcher is None:
+                continue
             if region == "au" and fetcher.name != "YfinanceFetcher":
                 continue
             if region == "cn" and fetcher.name == "TickFlowFetcher":
                 continue
             try:
-                data = fetcher.get_main_indices(region=region)
+                if named:
+                    data = self._call_fetcher_method(fetcher, "get_main_indices", region=region)
+                else:
+                    data = fetcher.get_main_indices(region=region)
                 if data:
                     logger.info(f"[{fetcher.name}] fetched index quotes")
                     return data
@@ -3726,7 +3753,8 @@ class DataFetcherManager:
         """获取市场涨跌统计（自动切换数据源）"""
         logger.info("[MarketStats] component=market_stats action=start purpose=%s", purpose)
         stats_kwargs = {} if allow_cache else {"allow_cache": False}
-        tickflow_fetcher = self._get_tickflow_fetcher()
+        named = named_operation_active()
+        tickflow_fetcher = None if named else self._get_tickflow_fetcher()
         if tickflow_fetcher is not None:
             started_at = time.monotonic()
             try:
@@ -3758,12 +3786,18 @@ class DataFetcherManager:
 
         # Tencent needs a full-market fan-out. Always try the existing stats
         # providers first, even if TENCENT_PRIORITY promotes its daily K-lines.
-        for fetcher in sorted(self._fetchers, key=lambda source: source.name == "TencentFetcher"):
-            if fetcher.name == "TickFlowFetcher":
+        fetchers = (
+            (self._named_market_fetcher(),) if named else
+            sorted(self._get_fetchers_snapshot(), key=lambda source: source.name == "TencentFetcher")
+        )
+        for fetcher in fetchers:
+            if fetcher is None or fetcher.name == "TickFlowFetcher":
                 continue
             started_at = time.monotonic()
             try:
-                if purpose == "market_sentiment" and fetcher.name == "TencentFetcher":
+                if named:
+                    data = self._call_fetcher_method(fetcher, "get_market_stats", **stats_kwargs)
+                elif purpose == "market_sentiment" and fetcher.name == "TencentFetcher":
                     data = fetcher.get_market_stats(**stats_kwargs, require_close=True)
                 else:
                     data = fetcher.get_market_stats(**stats_kwargs)
@@ -3885,13 +3919,14 @@ class DataFetcherManager:
             response = restriction_response(exc)
             status = getattr(response, "status_code", None)
             timed_out = request_timed_out(exc)
-            error = str(exc) or (
-                f"HTTP {status}" if status is not None
-                else f"{task_name} timeout" if timed_out
-                else type(exc).__name__
-            )
-            if http_restricted(exc) or request_budget_exhausted(exc) or timed_out:
-                error = _TerminalTaskError(error)
+            detail = str(exc)
+            if timed_out:
+                label = f"{task_name} timeout"
+                error = _TerminalTaskError(f"{label}: {detail}" if detail else label)
+            else:
+                error = detail or (f"HTTP {status}" if status is not None else type(exc).__name__)
+                if isinstance(exc, RateLimitError) or http_restricted(exc) or request_budget_exhausted(exc):
+                    error = _TerminalTaskError(error)
             return None, error, int((time.monotonic() - start) * 1000)
         return result_holder.get("value"), None, int((time.monotonic() - start) * 1000)
 
@@ -4721,7 +4756,8 @@ class DataFetcherManager:
             return {"status": "not_enabled", "reason": "baostock_fetcher_unavailable"}
         return reader(stock_code, year, quarter)
 
-    def get_valuation_history(self, stock_code: str, start_date: str, end_date: str) -> Dict[str, Any]:
+    def get_valuation_history(self, stock_code: str, start_date: str, end_date: str,
+                              *, as_of: Optional[str] = None) -> Dict[str, Any]:
         """Read a dated valuation series without requesting a current quote."""
         from .shared_workspace import shared_enabled
 
@@ -4730,6 +4766,10 @@ class DataFetcherManager:
         fetcher = self._get_fetcher_by_name("BaostockFetcher", capability="valuation_history")
         if not callable(getattr(fetcher, "get_valuation_history", None)):
             return {"status": "not_enabled", "reason": "baostock_fetcher_unavailable"}
+        if as_of is not None:
+            return self._call_fetcher_method(
+                fetcher, "get_valuation_history", stock_code, start_date, end_date, as_of=as_of,
+            )
         return self._call_fetcher_method(fetcher, "get_valuation_history", stock_code, start_date, end_date)
 
     def get_historical_minute_bars(self, stock_code: str, start_date: Optional[str], end_date: str, period: int,
@@ -5308,13 +5348,18 @@ class DataFetcherManager:
             merged_errors,
         )
 
-    def get_margin_context(self, stock_code: str, budget_seconds: Optional[float] = None) -> Dict[str, Any]:
+    def get_margin_context(self, stock_code: str, budget_seconds: Optional[float] = None,
+                           *, trade_date: Optional[str] = None) -> Dict[str, Any]:
         """两融数据块（fail-open）。"""
         from src.config import get_config
 
         config = get_config()
-        stock_code = normalize_stock_code(stock_code)
         timeout = float(budget_seconds if budget_seconds is not None else config.fundamental_fetch_timeout_seconds)
+        if trade_date is not None:
+            from .exchange_margin import dated_margin_context
+
+            return dated_margin_context(self, stock_code, trade_date, timeout)
+        stock_code = normalize_stock_code(stock_code)
         if _market_tag(stock_code) != "cn" or _is_etf_code(stock_code):
             return self._build_fundamental_block(
                 "not_supported",

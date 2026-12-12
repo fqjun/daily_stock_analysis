@@ -86,6 +86,23 @@ def safe_int(val: Any, default: Optional[int] = None) -> Optional[int]:
     return default
 
 
+def count_prefetched_stock_quotes(cache, stock_codes, *, load, code_columns, price_columns):
+    """Read a single provider's stock cache without dispatching per-code requests."""
+    data = cache["data"]
+    if data is None or time.time() - cache["timestamp"] >= cache["ttl"]:
+        load(stock_codes[0])
+        data = cache["data"]
+    if data is None or time.time() - cache["timestamp"] >= cache["ttl"]:
+        return 0
+    code_col = next((name for name in code_columns if name in data.columns), None)
+    price_col = next((name for name in price_columns if name in data.columns), None)
+    if code_col is None or price_col is None:
+        return 0
+    rows = data.loc[data[code_col].isin(stock_codes), [code_col, price_col]]
+    unique = rows.loc[~rows[code_col].duplicated(keep=False), price_col]
+    return sum(safe_float(value, 0.0) > 0 for value in unique)
+
+
 class RealtimeSource(Enum):
     """实时行情数据源"""
     EFINANCE = "efinance"           # 东方财富（efinance库）

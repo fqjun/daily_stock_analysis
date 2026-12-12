@@ -1030,21 +1030,20 @@ class BaostockFetcher(BaseFetcher):
                     **exc.provenance()}
 
 
-    def get_valuation_history(self, stock_code: str, start_date: str, end_date: str) -> dict:
-        """Return up to 92 calendar days of history through the shared BaoStock cache."""
-        from .shared_workspace import shared_cache_for
+    def get_valuation_history(self, stock_code: str, start_date: str, end_date: str,
+                              *, as_of: Optional[str] = None) -> dict:
+        """Return provider history, or read one archived close known by an explicit cutoff."""
+        from .shared_workspace import shared_cache_for, shared_enabled, workspace_module
 
-        configured = shared_cache_for("baostock_valuation_history")
-        if configured is None:
+        if not shared_enabled("baostock_valuation_history"):
             return {"status": "not_enabled", "reason": "baostock_valuation_history_disabled"}
-        from stock_data_shared import ShareError
-        from stock_data_shared.baostock import supports_a_share_daily, valuation_history_result
+        shared = workspace_module("stock_data_shared.baostock")
 
         qualified = stock_code.strip().lower()
         if re.fullmatch(r"[0-9]{6}\.(sh|sz)", qualified):
             code, market = qualified.split(".")
             qualified = f"{market}.{code}"
-        if not supports_a_share_daily(qualified):
+        if not shared.supports_a_share_daily(qualified):
             return {"status": "not_supported", "reason": "baostock_valuation_requires_sh_sz_a_share"}
 
         try:
@@ -1059,9 +1058,30 @@ class BaostockFetcher(BaseFetcher):
         identity = {"source": "baostock", "endpoint": "query_history_k_data_plus", "code": qualified,
                     "market": qualified[:2].upper(), "security_type": "stock",
                     "start_date": start_date, "end_date": end_date}
+        cutoff = None
+        revision = "latest_provider_revision"
+        if as_of is not None:
+            try:
+                cutoff = datetime.fromisoformat(as_of)
+                if cutoff.utcoffset() is None or first != last:
+                    raise ValueError
+            except (TypeError, ValueError):
+                return {**identity, "status": "error", "reason": "archive_requires_one_date_and_timezone",
+                        "upstream_calls": 0}
+            identity.update(endpoint=shared.CLOSE_ARCHIVE_ENDPOINT, basis="native_close_archive",
+                            as_of=cutoff.isoformat(), upstream_calls=0)
+            revision = "archived_provider_revision_at_collection"
         try:
-            result = valuation_history_result(qualified, start_date, end_date, self._baostock_session, configured)
-        except ShareError as exc:
+            if cutoff is None:
+                configured = shared_cache_for("baostock_valuation_history")
+                if configured is None:
+                    return {"status": "not_enabled", "reason": "baostock_valuation_history_disabled"}
+                result = shared.valuation_history_result(
+                    qualified, start_date, end_date, self._baostock_session, configured,
+                )
+            else:
+                result = shared.archived_valuation(qualified, first, cutoff)
+        except shared.ShareError as exc:
             return {**identity, "status": exc.status, "reason": exc.reason, "rows": [], **exc.provenance()}
 
         numeric_fields = {"close": "close", "pe_ttm": "peTTM", "pb_mrq": "pbMRQ", "ps_ttm": "psTTM",
@@ -1075,8 +1095,12 @@ class BaostockFetcher(BaseFetcher):
             rows.append(row)
         missing = {field: count for field in (*numeric_fields, "is_st")
                    if (count := sum(row[field] is None for row in rows))}
-        return {**identity, **result.provenance(), "status": "partial" if missing else "ok",
-                "revision": "latest_provider_revision", "rows": rows, "data_start": rows[0]["date"],
+        provenance = result.provenance()
+        if cutoff is not None:
+            del provenance["shared_cache"]
+            provenance["known_at"] = result.fetched_at
+        return {**identity, **provenance, "status": "partial" if missing else "ok",
+                "revision": revision, "rows": rows, "data_start": rows[0]["date"],
                 "record_count": len(rows), "missing_field_counts": missing}
 
 

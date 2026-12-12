@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
+import pytest
 
 if "json_repair" not in sys.modules:
     sys.modules["json_repair"] = MagicMock()
@@ -493,6 +494,87 @@ class TestFetcherSourceOptimization(unittest.TestCase):
         finally:
             DataFetcherManager.reset_daily_source_health()
 
+
+
+@pytest.mark.parametrize("source", ["efinance", "akshare_em"])
+def test_batch_prefetch_counts_verified_cache_rows_once_and_keeps_markets_separate(monkeypatch, source):
+    from data_provider import akshare_fetcher as ak, efinance_fetcher as ef
+    from data_provider.realtime_types import CircuitBreaker
+
+    config = SimpleNamespace(enable_realtime_quote=True, realtime_source_priority=source)
+    monkeypatch.setattr("src.config.get_config", lambda: config)
+    module = ef if source == "efinance" else ak
+    provider_cls = ef.EfinanceFetcher if source == "efinance" else ak.AkshareFetcher
+    # Exercise the normal fetcher call and cache without SDK initialization or a network request.
+    provider = object.__new__(provider_cls)
+    monkeypatch.setattr(provider, "_set_random_user_agent", lambda: None)
+    monkeypatch.setattr(provider, "_enforce_rate_limit", lambda: None)
+    cache = {"data": None, "timestamp": 0, "ttl": 30}
+    monkeypatch.setattr(module, "_realtime_cache", cache)
+    breaker = CircuitBreaker()
+    monkeypatch.setattr(module, "get_realtime_circuit_breaker", lambda: breaker)
+
+    code_key = "股票代码" if source == "efinance" else "代码"
+    # First requested symbol is absent. One valid row, one zero, one duplicate,
+    # and an unrelated row must not turn into five or more covered symbols.
+    frame = pd.DataFrame({code_key: ["000001", "000002", "000003", "000003", "600009", "999999"],
+                          "最新价": [20, 0, 18, 20, 12, 20]})
+    upstream = MagicMock(return_value=frame)
+    if source == "efinance":
+        monkeypatch.setattr(module, "shared_enabled", lambda name: name == "eastmoney_protection")
+        sdk = MagicMock(side_effect=AssertionError("unprotected SDK"))
+        monkeypatch.setitem(sys.modules, "efinance", SimpleNamespace(stock=SimpleNamespace(get_realtime_quotes=sdk)))
+        monkeypatch.setattr(module, "_get_market_quotes", upstream)
+        monkeypatch.setattr(module, "_ef_call_with_timeout", lambda request, *args: request(*args))
+    else:
+        monkeypatch.setitem(sys.modules, "akshare", SimpleNamespace(stock_zh_a_spot_em=upstream))
+        monkeypatch.setattr(module, "protected_paged_sdk_call", lambda request, _: request())
+    manager = DataFetcherManager(fetchers=[provider])
+    quotes = ["600005.SH", "SZ.000001", "000002", "000003.SZ", "SH600009",
+              "000001.SH", "600009.SZ", "510300", "600009", "AAPL", "900901"]
+    assert manager.prefetch_realtime_quotes(quotes) == 2
+    expected_args = (None,) if source == "efinance" else ()
+    upstream.assert_called_once_with(*expected_args)
+    assert manager.prefetch_realtime_quotes(quotes) == 2
+    upstream.assert_called_once_with(*expected_args)
+
+
+@pytest.mark.parametrize("priority", ["tushare,akshare_sina", "tencent", "tencent,akshare_sina,efinance"])
+def test_prefetch_does_not_use_single_symbol_sources_or_lower_priority_batches(monkeypatch, priority):
+    config = SimpleNamespace(enable_realtime_quote=True, realtime_source_priority=priority)
+    monkeypatch.setattr("src.config.get_config", lambda: config)
+    manager = DataFetcherManager(fetchers=[_StubFetcher("EfinanceFetcher", 0)])
+    choose = MagicMock(side_effect=AssertionError("no eligible batch route"))
+    monkeypatch.setattr(manager, "_get_fetcher_by_name", choose)
+    assert manager.prefetch_realtime_quotes(["600519", "600036", "600000", "000001", "000002"]) == 0
+    choose.assert_not_called()
+
+
+def test_empty_or_restricted_eastmoney_batch_does_not_probe_another_wrapper(monkeypatch):
+    import requests
+
+    config = SimpleNamespace(enable_realtime_quote=True, realtime_source_priority="efinance,akshare_em,tencent")
+    monkeypatch.setattr("src.config.get_config", lambda: config)
+    ef = _StubFetcher("EfinanceFetcher", 0)
+    ak = _StubFetcher("AkshareFetcher", 1)
+    ef.prefetch_realtime_stock_quotes = MagicMock(side_effect=requests.HTTPError("mock supplier stop"))
+    ak.prefetch_realtime_stock_quotes = MagicMock(side_effect=AssertionError("same provider"))
+    manager = DataFetcherManager(fetchers=[ef, ak])
+    monkeypatch.setattr(manager, "get_realtime_quote", MagicMock(side_effect=AssertionError("single-symbol fallback")))
+    assert manager.prefetch_realtime_quotes(["600519", "600036", "600000", "000001", "000002"]) == 0
+    ef.prefetch_realtime_stock_quotes.assert_called_once()
+    ak.prefetch_realtime_stock_quotes.assert_not_called()
+    manager.get_realtime_quote.assert_not_called()
+
+
+def test_prefetch_threshold_uses_distinct_cash_equities(monkeypatch):
+    config = SimpleNamespace(enable_realtime_quote=True, realtime_source_priority="akshare_em")
+    monkeypatch.setattr("src.config.get_config", lambda: config)
+    manager = DataFetcherManager(fetchers=[_StubFetcher("AkshareFetcher", 0)])
+    monkeypatch.setattr(manager, "_get_fetcher_by_name", MagicMock(side_effect=AssertionError("not five unique stocks")))
+    codes = ["000001.SZ", "000001.SH", "000001", "600519", "600519.SZ", "600519.SH", "510300", "920002.BJ"]
+    assert manager.prefetch_realtime_quotes(codes) == 0
+    manager._get_fetcher_by_name.assert_not_called()
 
 if __name__ == "__main__":
     unittest.main()

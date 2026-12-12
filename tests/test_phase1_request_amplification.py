@@ -385,3 +385,64 @@ def test_direct_adapter_does_not_use_session_after_budget_cancellation():
             budget.run(request_twice)
     assert get.call_count == 1
     assert 0 < get.call_args.kwargs["timeout"] <= 2
+
+
+
+def test_named_operation_without_eastmoney_guard_blocks_direct_page_and_sdk(monkeypatch):
+    from data_provider.eastmoney_requests import protected_sdk_call
+
+    monkeypatch.setenv("STOCK_DATA_SHARED_OPERATION_ID", "0" * 32)
+    monkeypatch.delenv("STOCK_DATA_SHARED_CAPABILITIES", raising=False)
+    sdk, direct, page = Mock(), Mock(), Mock()
+    monkeypatch.setattr(a_stock_data_adapter, "EM_SESSION", direct)
+    for route in (
+        lambda: protected_sdk_call(sdk, akshare_fetcher._AKSHARE_STOCK_CLIST),
+        lambda: a_stock_data_adapter.em_get(a_stock_data_adapter.DATACENTER_URL),
+        lambda: _fetch(page),
+        efinance_fetcher._get_market_quotes,
+    ):
+        with pytest.raises(ProviderRequestStopped, match="eastmoney_protection_not_enabled") as rejected:
+            route()
+        assert rejected.value.request_count == 0
+    for call in (sdk, direct.get, page.get):
+        call.assert_not_called()
+
+
+def test_named_market_review_skips_sdk_fallbacks_and_keeps_safe_page(managed_eastmoney, monkeypatch):
+    from stock_data_shared.protection import shared_operation
+
+    page = Mock()
+    rejection = _response(status=429)
+    page.get.side_effect = [_response(total=1, rows=[_row(1)]), rejection]
+    market_review = Mock(side_effect=AssertionError("unbudgeted TickFlow request"))
+    financed = SimpleNamespace(name="EfinanceFetcher", priority=3,
+        get_main_indices=Mock(return_value=[{"code": "sh000001"}]),
+        get_market_stats=lambda: {"up_count": len(efinance_fetcher._read_market_quote_pages(
+            page, _FIELDS, "mock", {}, coordinated=managed_eastmoney))})
+    # An independent SDK can be part of an ordinary market run. In a named
+    # operation the number of upstream page sends must be accounted for.
+    ak_sdk = Mock(side_effect=AssertionError("unbudgeted market SDK"))
+    other = SimpleNamespace(name="AkshareFetcher", priority=1, get_market_stats=ak_sdk, get_main_indices=ak_sdk)
+    manager = DataFetcherManager(fetchers=[other, financed])
+    monkeypatch.setattr(manager, "_get_tickflow_fetcher", market_review)
+    ak = akshare_fetcher.AkshareFetcher(sleep_min=0, sleep_max=0)
+    store, entitlement = managed_eastmoney
+    with shared_operation(store, entitlement, 2, 10) as operation:
+        for key, value in operation.child_environment({}).items():
+            monkeypatch.setenv(key, value)
+        with pytest.raises(ProviderRequestStopped, match="akshare_market_stats_sdk_transport_unobserved"):
+            ak.get_market_stats()
+        with pytest.raises(ProviderRequestStopped, match="akshare_index_sdk_transport_unobserved"):
+            ak.get_main_indices()
+        assert manager.get_main_indices("us") == []
+        assert manager.get_main_indices("cn") == [{"code": "sh000001"}]
+        assert manager.get_market_stats() == {"up_count": 1}
+        assert manager.get_market_stats() == {}
+        assert operation.counts() == {"http": 2, "sdk_query": 0, "tcp_session": 0}
+        assert manager.get_market_stats() == {}
+        monkeypatch.delenv("STOCK_DATA_SHARED_CAPABILITIES")
+        assert manager.get_market_stats() == {} and manager.get_main_indices("cn") == []
+    assert page.get.call_count == 2
+    market_review.assert_not_called()
+    ak_sdk.assert_not_called()
+    financed.get_main_indices.assert_called_once_with(region="cn")

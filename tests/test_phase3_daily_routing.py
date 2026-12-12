@@ -1,5 +1,6 @@
 """Daily provider selection regressions using synthetic responses."""
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -7,7 +8,8 @@ import pandas as pd
 import pytest
 import requests
 
-from data_provider import base
+from data_provider import base, shared_workspace
+from data_provider.baostock_fetcher import BaostockFetcher
 
 
 @pytest.fixture(autouse=True)
@@ -36,6 +38,54 @@ def test_daily_primary_success_and_later_recovery_need_no_backup():
     assert manager.get_daily_data("600519")[1] == "BaostockFetcher"
     assert manager.get_daily_data("600519")[1] == "EfinanceFetcher"
     independent.get_daily_data.assert_called_once()
+
+
+@pytest.mark.parametrize(("has_row", "terminal_code", "error"), [
+    pytest.param(True, "10001001", "next page failed", id="partial-cursor-failure"),
+    pytest.param(False, "0", "未查询到 600519 的数据", id="empty-success"),
+    pytest.param(True, "0", None, id="valid-zero-volume"),
+])
+def test_daily_baostock_cursor_completion(monkeypatch, diagnostic, has_row, terminal_code, error):
+    cursor = SimpleNamespace(
+        fields="date,open,high,low,close,volume,amount,pctChg".split(","),
+        error_code="0",
+        error_msg="",
+        get_row_data=Mock(return_value=["2026-11-27", "1440", "1440", "1440", "1440", "0", "0", "0"]),
+    )
+    rows_left = iter([True] if has_row else [])
+
+    def advance():
+        if next(rows_left, False):
+            return True
+        cursor.error_code = terminal_code
+        cursor.error_msg = "next page failed" if terminal_code != "0" else ""
+        return False
+
+    cursor.next = advance
+    client = SimpleNamespace(query_history_k_data_plus=Mock(return_value=cursor))
+    baostock = BaostockFetcher()
+    monkeypatch.setattr(baostock, "priority", 0)
+    monkeypatch.setattr(baostock, "_baostock_session", lambda: nullcontext(client))
+    monkeypatch.setattr(shared_workspace, "shared_cache_for", Mock(return_value=None))
+    independent = provider("EfinanceFetcher", 1, return_value=frame("600519"))
+    manager = base.DataFetcherManager([baostock, independent])
+
+    result, source = manager.get_daily_data("600519", start_date="2026-11-27", end_date="2026-11-30")
+
+    client.query_history_k_data_plus.assert_called_once()
+    assert cursor.get_row_data.call_count == int(has_row)
+    if error is None:
+        assert source == "BaostockFetcher"
+        assert result[["close", "volume", "amount"]].iloc[0].tolist() == [1440, 0, 0]
+        independent.get_daily_data.assert_not_called()
+    else:
+        assert source == "EfinanceFetcher"
+        assert result.iloc[0]["close"] == 1450
+        independent.get_daily_data.assert_called_once()
+        trace = diagnostic.call_args_list[0].kwargs
+        assert trace["provider"] == "BaostockFetcher" and trace["success"] is False
+        assert trace["fallback_to"] == "EfinanceFetcher"
+        assert error in trace["error_message"]
 
 
 @pytest.mark.parametrize("status", [403, 429, 503])

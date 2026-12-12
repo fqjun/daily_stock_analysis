@@ -357,3 +357,92 @@ def test_limit_up_pool_zero_pads_first_seal_times_before_sorting(monkeypatch, ak
     assert [row["code"] for row in result] == ["000001", "000003", "000002"]
     assert result[0]["first_limit_time"] == "092500"
     assert result[0]["last_limit_time"] == "093000"
+
+
+def test_named_tencent_quote_refuses_unmanaged_legacy_transport(monkeypatch):
+    from unittest.mock import Mock
+
+    from data_provider.base import DataFetcherManager
+    from data_provider.request_budget import ProviderRequestStopped
+
+    fetcher = object.__new__(AkshareFetcher)
+    pacing = Mock()
+    monkeypatch.setattr(fetcher, "_enforce_rate_limit", pacing)
+    breaker = _DummyCircuitBreaker()
+    monkeypatch.setattr("data_provider.akshare_fetcher.get_realtime_circuit_breaker", lambda: breaker)
+    monkeypatch.setattr("data_provider.akshare_fetcher.shared_cache_for", lambda name: None)
+    monkeypatch.setattr("data_provider.request_budget.getenv",
+                        lambda key: "test-operation" if key == "STOCK_DATA_SHARED_OPERATION_ID" else None)
+    transport = Mock(return_value=_DummyResponse(200, _make_tencent_payload()))
+    monkeypatch.setattr("data_provider.akshare_fetcher.requests.get", transport)
+
+    with pytest.raises(ProviderRequestStopped, match="tencent_quote_protection_not_enabled") as stopped:
+        fetcher.get_realtime_quote("601006", source="tencent")
+    assert (stopped.value.status, stopped.value.request_count) == ("unsupported", 0)
+    assert breaker.successes == breaker.failures == []
+    transport.assert_not_called()
+    pacing.assert_not_called()
+
+    config = SimpleNamespace(enable_realtime_quote=True, realtime_source_priority="akshare_qq,tencent")
+    monkeypatch.setattr("src.config.get_config", lambda: config)
+    trace = Mock()
+    monkeypatch.setattr("data_provider.base.record_provider_run", trace)
+    assert DataFetcherManager(fetchers=[fetcher]).get_realtime_quote("601006") is None
+    trace.assert_called_once()
+    assert trace.call_args.kwargs["success"] is False
+    assert trace.call_args.kwargs["error_message"] == "unsupported: tencent_quote_protection_not_enabled"
+    transport.assert_not_called()
+    pacing.assert_not_called()
+
+
+def test_unnamed_tencent_quote_retains_legacy_transport(monkeypatch):
+    from unittest.mock import Mock
+
+    fetcher = object.__new__(AkshareFetcher)
+    monkeypatch.setattr(fetcher, "_enforce_rate_limit", lambda: None)
+    monkeypatch.setattr("data_provider.akshare_fetcher.get_realtime_circuit_breaker", _DummyCircuitBreaker)
+    monkeypatch.setattr("data_provider.akshare_fetcher.shared_cache_for", lambda name: None)
+    monkeypatch.setattr("data_provider.request_budget.getenv", lambda key: None)
+    transport = Mock(return_value=_DummyResponse(200, _make_tencent_payload(timestamp="20261204150000")))
+    monkeypatch.setattr("data_provider.akshare_fetcher.requests.get", transport)
+
+    quote = fetcher.get_realtime_quote("601006", source="tencent")
+    transport.assert_called_once()
+    assert transport.call_args.args[0] == f"http://{TENCENT_REALTIME_ENDPOINT}=sh601006"
+    assert (quote.source.value, quote.price, quote.as_of) == ("tencent", 5.19, "2026-12-04T15:00:00+08:00")
+
+
+def test_named_tencent_quote_uses_guarded_operation_and_reuses_warm_cache(monkeypatch, tmp_path):
+    from datetime import datetime
+    from unittest.mock import Mock
+
+    from stock_data_shared import SharedCache
+    from stock_data_shared import protection, tencent_quote
+
+    fetcher = object.__new__(AkshareFetcher)
+    monkeypatch.setattr(fetcher, "_enforce_rate_limit", lambda: None)
+    monkeypatch.setattr("data_provider.akshare_fetcher.get_realtime_circuit_breaker", _DummyCircuitBreaker)
+    monkeypatch.setattr("data_provider.akshare_fetcher.workspace_module", lambda _: tencent_quote)
+    store = SharedCache(tmp_path / "quotes.sqlite")
+    entitlement = "offline-tencent"
+    observed = datetime.fromisoformat("2026-12-04T16:00:00+08:00")
+    monkeypatch.setattr(tencent_quote, "_now", lambda: observed)
+    monkeypatch.setattr(tencent_quote, "REQUEST_INTERVAL", 0)
+    monkeypatch.setattr("data_provider.akshare_fetcher.shared_cache_for", lambda _: (store, entitlement))
+    payload = _make_tencent_payload(timestamp="20261204150000").removesuffix('";') + '~~~";'
+    transport = Mock(return_value=SimpleNamespace(status_code=200, headers={}, content=payload.encode("gb18030")))
+    monkeypatch.setattr(tencent_quote.requests, "get", transport)
+
+    with protection.shared_operation(store, entitlement, 1, 5) as operation:
+        monkeypatch.setattr("data_provider.request_budget.getenv", lambda key: operation.operation_id)
+        monkeypatch.setattr(protection, "_operation_binding", lambda: (operation.operation_id, entitlement))
+        cold = fetcher.get_realtime_quote("601006", source="tencent")
+        hot = fetcher.get_realtime_quote("601006", source="tencent")
+        assert cold.provenance["request_count"] == 1 and cold.provenance["cache_hit"] is False
+        assert hot.provenance["request_count"] == 0 and hot.provenance["cache_hit"] is True
+        assert hot.source is cold.source and hot.price == cold.price == 5.19
+        with pytest.raises(protection.ProtectionError, match="shared_operation_budget_exhausted"):
+            fetcher.get_realtime_quote("600519", source="tencent")
+        assert operation.counts() == {"http": 1, "sdk_query": 0, "tcp_session": 0}
+    transport.assert_called_once()
+    assert transport.call_args.args[0] == f"https://{TENCENT_REALTIME_ENDPOINT}=sh601006"

@@ -4,9 +4,20 @@ from contextlib import contextmanager
 
 from src.patches.eastmoney_patch import eastmoney_patch_active
 from .request_budget import (
-    ProviderRequestStopped, check_request_budget, request_timeout, restriction_response,
+    ProviderRequestStopped, check_request_budget, named_operation_active, request_timeout, restriction_response,
 )
 from .shared_workspace import shared_cache_for
+
+
+def require_named_eastmoney_guard(configured):
+    if configured is None and named_operation_active():
+        raise ProviderRequestStopped("unsupported", "eastmoney_protection_not_enabled")
+
+
+def configured_eastmoney():
+    configured = shared_cache_for("eastmoney_protection")
+    require_named_eastmoney_guard(configured)
+    return configured
 
 
 @contextmanager
@@ -40,7 +51,7 @@ def protected_request(send, url, configured, *, interval=1.0):
 
 
 def protected_sdk_call(call, endpoint, **kwargs):
-    configured = shared_cache_for("eastmoney_protection")
+    configured = configured_eastmoney()
     if configured is None:
         return call(**kwargs)
     from stock_data_shared.eastmoney import sdk_query
@@ -52,12 +63,18 @@ def protected_sdk_call(call, endpoint, **kwargs):
 
 def protected_paged_sdk_call(call, endpoint):
     """Reject legacy SDK pagination with unobservable per-page limits in managed mode."""
-    configured = shared_cache_for("eastmoney_protection")
+    require_observable_transport(endpoint, reason="sdk_pagination_unbounded")
+    return call()
+
+
+def require_observable_transport(endpoint, *, reason):
+    """Reject an SDK whose HTTP status or transmissions cannot honor the shared boundary."""
+    configured = configured_eastmoney()
     if configured is None:
-        return call()
+        return
     from stock_data_shared.eastmoney import check_cooldown
 
     with _managed_attempt():
         check_cooldown(endpoint, configured[0])
         check_request_budget()
-        raise ProviderRequestStopped("unsupported", "sdk_pagination_unbounded")
+        raise ProviderRequestStopped("unsupported", reason)

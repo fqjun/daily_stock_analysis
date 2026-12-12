@@ -52,11 +52,14 @@ from .board_rankings import BOARD_MOVERS_SAMPLE_SOURCE, is_broad_hotspot_board
 from .realtime_types import (
     UnifiedRealtimeQuote, ChipDistribution, RealtimeSource,
     get_realtime_circuit_breaker, get_chip_circuit_breaker,
-    safe_float, safe_int  # 使用统一的类型转换函数
+    safe_float, safe_int, count_prefetched_stock_quotes
 )
 from .us_index_mapping import is_us_index_code, is_us_stock_code
-from .eastmoney_requests import protected_paged_sdk_call, protected_sdk_call
-from .request_budget import check_request_budget, http_restricted, request_timeout, request_budget_exhausted
+from .eastmoney_requests import protected_paged_sdk_call, protected_sdk_call, require_observable_transport
+from .request_budget import (
+    ProviderRequestStopped, check_request_budget, http_restricted, named_operation_active,
+    request_budget_exhausted, request_timeout,
+)
 from .shared_workspace import shared_cache_for, shared_enabled, workspace_module
 
 
@@ -1123,6 +1126,14 @@ class AkshareFetcher(BaseFetcher):
             )
             return None
     
+    def prefetch_realtime_stock_quotes(self, stock_codes: tuple[str, ...]) -> int:
+        if not get_realtime_circuit_breaker().is_available("akshare_em"):
+            return 0
+        return count_prefetched_stock_quotes(
+            _realtime_cache, stock_codes, load=(lambda code: self.get_realtime_quote(code, source="em")),
+            code_columns=("代码",), price_columns=("最新价",),
+        )
+
     def get_realtime_quote(self, stock_code: str, source: str = "em") -> Optional[UnifiedRealtimeQuote]:
         """
         获取实时行情数据（支持多数据源）
@@ -1141,6 +1152,14 @@ class AkshareFetcher(BaseFetcher):
         """
         circuit_breaker = get_realtime_circuit_breaker()
 
+        target = parse_analysis_target(stock_code)
+        if target.asset_type == ParseStatus.INDEX:
+            if source in {"tencent", "sina"} and circuit_breaker.is_available(f"akshare_{source}"):
+                if source == "tencent":
+                    return self._get_stock_realtime_quote_tencent(target.canonical_id)
+                return self._get_stock_realtime_quote_sina(target.canonical_id)
+            return None
+
         # 根据代码类型选择不同的获取方法
         if _is_us_code(stock_code):
             # 美股不使用 Akshare，由 YfinanceFetcher 处理
@@ -1149,11 +1168,18 @@ class AkshareFetcher(BaseFetcher):
         elif _is_hk_code(stock_code):
             return self._get_hk_realtime_quote(stock_code)
         elif _is_etf_code(stock_code):
+            if source == "tencent" and (shared_enabled("tencent_quote") or named_operation_active()):
+                if circuit_breaker.is_available("akshare_tencent"):
+                    return self._get_stock_realtime_quote_tencent(stock_code)
+                return None
             source_key = "akshare_etf"
             if not circuit_breaker.is_available(source_key):
                 logger.info(f"[Circuit Breaker] Data source {source_key} is open, skipping")
                 return None
-            return self._get_etf_realtime_quote(stock_code)
+            # The SDK ETF listing is Eastmoney, regardless of this fetcher's name.
+            if source == "em":
+                return self._get_etf_realtime_quote(stock_code)
+            return None
         else:
             source_key = f"akshare_{source}"
             if not circuit_breaker.is_available(source_key):
@@ -1450,11 +1476,17 @@ class AkshareFetcher(BaseFetcher):
         """
         circuit_breaker = get_realtime_circuit_breaker()
         source_key = "akshare_tencent"
-        symbol = _to_sina_tx_symbol(stock_code)
+        target = parse_analysis_target(stock_code)
+        is_index = target.asset_type == ParseStatus.INDEX
+        symbol = target.canonical_id if is_index else _to_sina_tx_symbol(stock_code)
+        if is_index and not symbol.startswith(("sh", "sz")):
+            return None
         url = f"http://{TENCENT_REALTIME_ENDPOINT}={symbol}"
         api_start = time.time()
         
         configured = shared_cache_for("tencent_quote")
+        if configured is None and named_operation_active():
+            raise ProviderRequestStopped("unsupported", "tencent_quote_protection_not_enabled")
         if configured:
             adapter = workspace_module("stock_data_shared.tencent_quote")
             rows = adapter.snapshot_rows([symbol], configured, before_start=check_request_budget,
@@ -1466,6 +1498,12 @@ class AkshareFetcher(BaseFetcher):
             if quote is None:
                 circuit_breaker.record_failure(source_key, "Tencent quote identity or price did not match the request")
                 return None
+            if is_index or _is_etf_code(stock_code):
+                # Quote price and trade time are verified for these instrument types.
+                quote.pe_ratio = quote.pb_ratio = quote.total_mv = quote.circ_mv = None
+                quote.volume = quote.volume_unit = None
+            if is_index:
+                quote.provenance = {**row["provenance"], "instrument_type": "index"}
             circuit_breaker.record_success(source_key)
             return quote
 
@@ -1969,8 +2007,6 @@ class AkshareFetcher(BaseFetcher):
         Returns:
             ChipDistribution 对象（最新一天的数据），获取失败返回 None
         """
-        import akshare as ak
-
         # 美股没有筹码分布数据（Akshare 不支持）
         if _is_us_code(stock_code):
             logger.debug(f"[API Skip] {stock_code} is a US stock, no chip distribution data")
@@ -1985,8 +2021,14 @@ class AkshareFetcher(BaseFetcher):
         if _is_etf_code(stock_code):
             logger.debug(f"[API Skip] {stock_code} is an ETF/index, no chip distribution data")
             return None
-        
+
+        # stock_cyq_em parses JSON before exposing HTTP rejection information.
+        require_observable_transport("https://push2his.eastmoney.com/api/qt/stock/kline/get",
+                                     reason="chip_sdk_http_status_unobservable")
+
         try:
+            import akshare as ak
+
             # 防封禁策略
             self._set_random_user_agent()
             self._enforce_rate_limit()
@@ -2063,7 +2105,10 @@ class AkshareFetcher(BaseFetcher):
         result['realtime_quote'] = self.get_realtime_quote(stock_code)
         
         # 获取筹码分布
-        result['chip_distribution'] = self.get_chip_distribution(stock_code)
+        try:
+            result['chip_distribution'] = self.get_chip_distribution(stock_code)
+        except ProviderRequestStopped as exc:
+            logger.debug("[筹码分布] %s 未发送: %s", stock_code, exc.reason)
         
         return result
 
@@ -2073,6 +2118,8 @@ class AkshareFetcher(BaseFetcher):
         """
         if region != "cn":
             return None
+        if named_operation_active():
+            raise ProviderRequestStopped("unsupported", "akshare_index_sdk_transport_unobserved")
         import akshare as ak
 
         # 主要指数代码映射
@@ -2143,6 +2190,8 @@ class AkshareFetcher(BaseFetcher):
 
         两条路径都发起新行情请求。
         """
+        if named_operation_active():
+            require_observable_transport(_AKSHARE_STOCK_CLIST, reason="akshare_market_stats_sdk_transport_unobserved")
         import akshare as ak
 
         # 优先东财接口

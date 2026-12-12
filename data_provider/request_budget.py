@@ -1,6 +1,7 @@
 """Cooperative deadline shared by the manager and its network workers."""
 
 from contextvars import ContextVar
+from os import getenv
 from threading import Event
 from time import monotonic
 
@@ -8,6 +9,10 @@ import requests
 
 
 _current_budget = ContextVar("provider_request_budget", default=None)
+
+
+def named_operation_active():
+    return getenv("STOCK_DATA_SHARED_OPERATION_ID") is not None
 
 
 class ProviderRequestStopped(RuntimeError):

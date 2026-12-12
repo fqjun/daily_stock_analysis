@@ -70,7 +70,7 @@ from .base import (
 from .realtime_types import (
     UnifiedRealtimeQuote, RealtimeSource,
     get_realtime_circuit_breaker,
-    safe_float, safe_int  # 使用统一的类型转换函数
+    safe_float, safe_int, count_prefetched_stock_quotes
 )
 
 
@@ -119,9 +119,14 @@ class EfinanceRealtimeQuote:
 
 from contextvars import copy_context
 from datetime import datetime
-from .eastmoney_requests import pagination_budget, protected_request
-from .request_budget import ProviderRequestStopped, RequestBudget, check_request_budget, http_restricted, request_budget_exhausted, request_timeout
-from .shared_workspace import shared_cache_for, shared_enabled
+from .eastmoney_requests import (
+    configured_eastmoney, pagination_budget, protected_request, require_named_eastmoney_guard,
+)
+from .request_budget import (
+    ProviderRequestStopped, RequestBudget, check_request_budget, http_restricted, named_operation_active,
+    request_budget_exhausted, request_timeout,
+)
+from .shared_workspace import shared_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -239,6 +244,8 @@ _CLIST_MAX_PAGES = 100
 
 def _read_market_quote_pages(session, fields, market_filter, headers, *, coordinated=None):
     """Read each clist page once and reject incomplete or inconsistent snapshots."""
+    require_named_eastmoney_guard(coordinated)
+
     def page(number, page_size):
         check_request_budget()
         params = {
@@ -304,12 +311,12 @@ def _read_market_quote_pages(session, fields, market_filter, headers, *, coordin
 
 def _get_market_quotes(markets=None):
     """Use efinance's market filters and output columns with local pagination."""
+    coordinated = configured_eastmoney()
     from efinance.common.config import EASTMONEY_QUOTE_FIELDS, EASTMONEY_REQUEST_HEADERS, FS_DICT, MARKET_NUMBER_DICT
     from efinance.utils import to_numeric
 
     columns = EASTMONEY_QUOTE_FIELDS
     market_filter = ",".join(FS_DICT[name] for name in (markets or ["stock"]))
-    coordinated = shared_cache_for("eastmoney_protection")
     with pagination_budget(coordinated, _CLIST_MAX_PAGES, _EF_CALL_TIMEOUT), requests.Session() as session:
         rows = _read_market_quote_pages(session, columns, market_filter, EASTMONEY_REQUEST_HEADERS,
                                         coordinated=coordinated)
@@ -332,7 +339,7 @@ def _get_market_quotes(markets=None):
 
 
 def _guarded_market_quotes(sdk_call, markets=None):
-    if shared_enabled("eastmoney_protection"):
+    if shared_enabled("eastmoney_protection") or named_operation_active():
         return _get_market_quotes(markets)
     return sdk_call() if markets is None else sdk_call(markets)
 
@@ -548,7 +555,7 @@ class EfinanceFetcher(BaseFetcher):
         - klt: 周期，101=日线
         - fqt: 复权方式，1=前复权
         """
-        if shared_enabled("eastmoney_protection"):
+        if shared_enabled("eastmoney_protection") or named_operation_active():
             raise ProviderRequestStopped("unsupported", "sdk_tls_verification_disabled")
 
         import efinance as ef
@@ -651,7 +658,7 @@ class EfinanceFetcher(BaseFetcher):
         Returns:
             ETF historical OHLCV DataFrame
         """
-        if shared_enabled("eastmoney_protection"):
+        if shared_enabled("eastmoney_protection") or named_operation_active():
             raise ProviderRequestStopped("unsupported", "sdk_tls_verification_disabled")
 
         import efinance as ef
@@ -804,6 +811,14 @@ class EfinanceFetcher(BaseFetcher):
             lambda val: val.zfill(6) if val.isdigit() else val
         )
         return target_code, df[code_series == target_code]
+
+    def prefetch_realtime_stock_quotes(self, stock_codes: tuple[str, ...]) -> int:
+        if not get_realtime_circuit_breaker().is_available("efinance"):
+            return 0
+        return count_prefetched_stock_quotes(
+            _realtime_cache, stock_codes, load=self.get_realtime_quote,
+            code_columns=("股票代码", "code"), price_columns=("最新价", "price"),
+        )
 
     def get_realtime_quote(self, stock_code: str) -> Optional[UnifiedRealtimeQuote]:
         """

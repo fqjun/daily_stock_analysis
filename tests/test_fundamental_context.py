@@ -489,23 +489,39 @@ class TestFundamentalContext(unittest.TestCase):
         manager = DataFetcherManager(fetchers=[])
         manager._fundamental_timeout_slots = BoundedSemaphore(1)
 
-        unblock = Event()
+        running, unblock = Event(), Event()
 
         def _hanging_task():
-            unblock.wait(timeout=0.5)
+            running.set()
+            unblock.wait(timeout=5)
             return 1
 
-        try:
-            result, err, _ = manager._run_with_timeout(_hanging_task, 0.01, "hang")
-            self.assertIsNone(result)
-            self.assertIn("timeout", err or "")
+        def join_timeout():
+            self.assertTrue(running.wait(timeout=5))
+            return 0.0
 
-            result2, err2, _ = manager._run_with_timeout(_hanging_task, 0.01, "hang")
-            self.assertIsNone(result2)
-            self.assertIn("worker pool exhausted", err2 or "")
+        budget = SimpleNamespace(run=lambda task: task(), remaining=join_timeout, cancelled=Event())
+        try:
+            with patch("data_provider.base.RequestBudget", return_value=budget):
+                result, err, _ = manager._run_with_timeout(_hanging_task, 0.01, "hang")
+                self.assertIsNone(result)
+                self.assertEqual(err, "hang timeout")
+                self.assertTrue(budget.cancelled.is_set())
+
+                result2, err2, _ = manager._run_with_timeout(_hanging_task, 0.01, "hang")
+                self.assertIsNone(result2)
+                self.assertIn("worker pool exhausted", err2 or "")
         finally:
             unblock.set()
-            time.sleep(0.02)
+
+    def test_request_budget_timeout_keeps_detail_and_stops_retrying(self) -> None:
+        manager = DataFetcherManager(fetchers=[])
+        task = Mock(side_effect=TimeoutError("provider request budget expired"))
+        with patch.object(manager, "_get_fundamental_config", return_value=SimpleNamespace(fundamental_retry_max=3)):
+            result, err, _ = manager._run_with_retry(task, 5.0, "fundamentals")
+        self.assertIsNone(result)
+        self.assertEqual(err, "fundamentals timeout: provider request budget expired")
+        task.assert_called_once_with()
 
     def test_timeout_pool_rejection_records_elapsed_not_budget(self) -> None:
         manager = DataFetcherManager(fetchers=[])

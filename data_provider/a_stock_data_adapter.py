@@ -33,7 +33,7 @@ import requests
 import urllib.request
 
 from .request_budget import check_request_budget, http_restricted, request_timeout
-from .shared_workspace import shared_cache_for, workspace_module
+from .shared_workspace import shared_cache_for, shared_enabled, workspace_module
 
 logger = logging.getLogger(__name__)
 
@@ -91,16 +91,16 @@ _em_last_call = [0.0]
 def em_get(url: str, params: dict = None, headers: dict = None,
            timeout: int = 15, **kwargs):
     """东财统一请求入口：自动节流 + 复用 session + 默认 UA。"""
+    from .eastmoney_requests import configured_eastmoney, protected_request
+
+    coordinated = configured_eastmoney()
     check_request_budget()
     wait = EM_MIN_INTERVAL - (time.time() - _em_last_call[0])
     if wait > 0:
         time.sleep(wait + random.uniform(0.1, 0.5))
     timeout = request_timeout(timeout)
     try:
-        from .shared_workspace import shared_cache_for
-        coordinated = shared_cache_for("eastmoney_protection")
         if coordinated is not None:
-            from .eastmoney_requests import protected_request
             kwargs["allow_redirects"] = False
             if kwargs.get("verify") is False:
                 raise ValueError("共享东财请求要求 TLS 证书校验")
@@ -979,8 +979,8 @@ def eastmoney_stock_info(code: str) -> dict:
 
 def sina_financial_report(code: str, report_type: str = "lrb", num: int = 8) -> list:
     """新浪财报三表。report_type: fzb/lrb/llb"""
-    prefix = "sh" if code.startswith("6") else "sz"
-    paper_code = f"{prefix}{code}"
+    prefix, digits = _cn_security(code)
+    paper_code = f"{prefix}{digits}"
     url = "https://quotes.sina.cn/cn/api/openapi.php/CompanyFinanceService.getFinanceReport2022"
     params = {
         "paperCode": paper_code,
@@ -989,9 +989,13 @@ def sina_financial_report(code: str, report_type: str = "lrb", num: int = 8) -> 
         "page": "1",
         "num": str(num),
     }
-    headers = {"User-Agent": UA}
-    r = requests.get(url, params=params, headers=headers, timeout=15)
-    report_list = r.json().get("result", {}).get("data", {}).get("report_list", {}) or {}
+    if shared_enabled("sina_public_financial_reports") or os.getenv("STOCK_DATA_SHARED_OPERATION_ID") is not None:
+        source = workspace_module("stock_data_shared.sina_financial_reports")
+        report_list = source.read_report_list(params)
+    else:
+        r = requests.get(url, params=params, headers={"User-Agent": UA}, timeout=15)
+        r.raise_for_status()
+        report_list = r.json().get("result", {}).get("data", {}).get("report_list", {}) or {}
 
     rows = []
     for period in sorted(report_list.keys(), reverse=True)[:num]:
@@ -1289,8 +1293,7 @@ def get_announcements(stock_code: str) -> Dict[str, Any]:
 def get_financial_report(stock_code: str) -> Dict[str, Any]:
     """获取财报数据"""
     try:
-        code = stock_code.replace("SH", "").replace("SZ", "").replace("BJ", "")
-        data = sina_financial_report(code, report_type="lrb", num=8)
+        data = sina_financial_report(stock_code, report_type="lrb", num=8)
         if data:
             return {
                 "status": "ok",
@@ -1300,7 +1303,14 @@ def get_financial_report(stock_code: str) -> Dict[str, Any]:
         return {"status": "no_data", "data": [], "source": "sina"}
     except Exception as e:
         logger.error(f"获取财报数据失败: {e}")
-        return {"status": "error", "data": [], "error": str(e)}
+        result = _eastmoney_error(e, [])
+        reason = getattr(e, "reason", None)
+        if reason:
+            status = getattr(e, "status", None)
+            result["error_kind"] = status if status in ("cooldown", "restricted") else reason
+            details = getattr(e, "details", {})
+            result.update({key: details[key] for key in ("request_count", "http_status") if key in details})
+        return {**result, "source": "sina"}
 
 
 def get_dividend_data(stock_code: str) -> Dict[str, Any]:
