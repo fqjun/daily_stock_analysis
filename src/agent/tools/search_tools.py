@@ -232,7 +232,7 @@ def _handle_search_comprehensive_intel(stock_code: str, stock_name: str) -> dict
     canonical_code = _canonical_search_code(stock_code)
     asset_type = _resolve_search_asset_type(stock_code)
 
-    if not service.is_available and not issuer_enabled(stock_code):
+    if not service.is_available and not issuer_enabled(query_code):
         return {"error": "No search engine available (no API keys configured)"}
 
     if _stock_run_cancelled():
@@ -293,6 +293,8 @@ def _handle_search_comprehensive_intel(stock_code: str, stock_name: str) -> dict
             }
         elif response and dim_name == "announcements":
             dimensions[dim_name] = {"success": False, "provider": response.provider, "error": response.error_message}
+            if details := getattr(response, "error_details", None):
+                dimensions[dim_name]["error_details"] = details
 
     if _stock_run_cancelled():
         record_news_evidence(0)

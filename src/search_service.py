@@ -270,6 +270,7 @@ class SearchResponse:
     success: bool = True
     error_message: Optional[str] = None
     search_time: float = 0.0  # 搜索耗时（秒）
+    error_details: Optional[Dict[str, Any]] = None
     
     def mark_retrieved(self) -> None:
         """Record actual acquisition once; preserve timestamps on cached/copied results."""
@@ -4766,6 +4767,7 @@ class SearchService:
         if issuer is not None:
             issuer_code, exchange, fetch = issuer
             query = f"{stock_name} {issuer_code} {exchange}公告"
+            raise_if_stock_cancelled()
             try:
                 entries = fetch(issuer_code, days=search_days, limit=target_per_dimension)
                 results["announcements"] = SearchResponse(query, [
@@ -4776,7 +4778,9 @@ class SearchService:
             except official_disclosures.DisclosureError as exc:
                 results["announcements"] = SearchResponse(
                     query, [], exchange, success=False, error_message=f"{exc.status}: {exc}",
+                    error_details=exc.as_dict(),
                 )
+            raise_if_stock_cancelled()
             search_count += 1
 
         logger.info(

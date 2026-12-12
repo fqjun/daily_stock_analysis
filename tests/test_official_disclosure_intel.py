@@ -126,6 +126,130 @@ def test_transport_error_not_empty_data(monkeypatch):
         with pytest.raises(official.DisclosureError) as error:
             official._read(official.SSE)
     assert error.value.status == "network_error"
+    assert error.value.as_dict()["request_count"] == 1
+
+
+@pytest.fixture
+def shared_disclosures(monkeypatch, tmp_path):
+    protection = official.shared_workspace.workspace_module("stock_data_shared.protection")
+    path = tmp_path / "disclosures.sqlite"
+    monkeypatch.setenv("STOCK_DATA_SHARED_CAPABILITIES", "exchange_disclosures")
+    monkeypatch.setenv("STOCK_DATA_SHARED_DB", str(path))
+    monkeypatch.setenv("STOCK_DATA_SHARED_ENTITLEMENT", "test-disclosures")
+    monkeypatch.delenv(protection.OPERATION_ENV, raising=False)
+    cache, entitlement = official.shared_workspace.shared_cache_for("exchange_disclosures")
+    return protection, cache, entitlement
+
+
+def test_disclosures_charge_shared_budget_only_when_sent(shared_disclosures, monkeypatch):
+    protection, cache, entitlement = shared_disclosures
+    reply = Mock(status_code=200, headers={})
+    reply.iter_content.return_value = [sse_body(SSE_ROW)]
+    with (
+        protection.shared_operation(cache, entitlement, 1, 20) as operation,
+        patch.object(official.requests, "get") as get,
+        patch.object(official.requests, "post") as post,
+    ):
+        monkeypatch.setenv(protection.OPERATION_ENV, operation.operation_id)
+        get.return_value.__enter__.return_value = reply
+        body = official._read(official.SSE)
+        assert official.parse_sse(body, "600519")[0].title == SSE_ROW["TITLE"]
+        with pytest.raises(official.DisclosureError) as denied:
+            official.szse_announcements("000001", days=30)
+        assert denied.value.as_dict() == {
+            "status": "error", "reason": "shared_operation_budget_exhausted", "provider": "szse.cn",
+            "host": "www.szse.cn", "endpoint": "/api/disc/announcement/annList", "request_count": 0,
+        }
+        get.assert_called_once()
+        post.assert_not_called()
+        assert operation.counts()["http"] == 1
+
+
+def test_disclosure_restriction_persists_in_shared_store_and_keeps_other_exchange(shared_disclosures, monkeypatch):
+    protection, cache, entitlement = shared_disclosures
+    monkeypatch.setenv("OFFICIAL_DISCLOSURE_INTEL", "true")
+    service = SearchService(searxng_public_instances_enabled=False)
+    monkeypatch.setattr(search_tools, "_get_search_service", lambda: service)
+    ok = Mock(status_code=200, headers={})
+    ok.iter_content.return_value = [sse_body(SSE_ROW)]
+    with (
+        protection.shared_operation(cache, entitlement, 2, 20) as operation,
+        patch.object(official.requests, "get") as get,
+        patch.object(official.requests, "post") as post,
+    ):
+        monkeypatch.setenv(protection.OPERATION_ENV, operation.operation_id)
+        post.return_value.__enter__.return_value = Mock(status_code=429, headers={"Retry-After": "3600"})
+        denied = search_tools._handle_search_comprehensive_intel("000001.SZ", "平安银行")
+        with cache.connection() as conn:
+            restriction = conn.execute("SELECT provider, scope, subject, until FROM source_cooldown").fetchone()
+        assert tuple(restriction[:3]) == ("szse.cn", "host", "www.szse.cn")
+        monkeypatch.setattr(official, "_NEXT_REQUEST", {})
+        cooled = search_tools._handle_search_comprehensive_intel("000001.SZ", "平安银行")
+
+        get.return_value.__enter__.return_value = ok
+        assert official._read(official.SSE) == sse_body(SSE_ROW)
+        get.assert_called_once()
+        post.assert_called_once()
+        assert operation.counts()["http"] == 2
+
+    details = denied["dimensions"]["announcements"]["error_details"]
+    assert (details["status"], details["reason"], details["request_count"], details["http_status"]) == (
+        "restricted", "provider_restriction", 1, 429,
+    )
+    assert details["cooldown_until_epoch"] == restriction[3]
+    details = cooled["dimensions"]["announcements"]["error_details"]
+    assert (details["status"], details["reason"], details["request_count"]) == ("cooldown", "provider_restriction", 0)
+    assert "http_status" not in details
+
+
+def test_disclosure_parse_error_reports_dispatch_and_omits_payload(shared_disclosures, monkeypatch):
+    protection, cache, entitlement = shared_disclosures
+    monkeypatch.setenv("OFFICIAL_DISCLOSURE_INTEL", "true")
+    service = SearchService(searxng_public_instances_enabled=False)
+    monkeypatch.setattr(search_tools, "_get_search_service", lambda: service)
+    reply = Mock(status_code=200, headers={})
+    reply.iter_content.return_value = [sse_body({**SSE_ROW, "SSEDATE": "raw invalid value"})]
+    with protection.shared_operation(cache, entitlement, 1, 20) as operation, patch.object(official.requests, "get") as get:
+        monkeypatch.setenv(protection.OPERATION_ENV, operation.operation_id)
+        get.return_value.__enter__.return_value = reply
+        result = search_tools._handle_search_comprehensive_intel("600519.SH", "贵州茅台")
+        assert operation.counts()["http"] == 1
+        get.assert_called_once()
+
+    summary = result["dimensions"]["announcements"]
+    assert summary["error_details"] == {
+        "status": "parse_error", "reason": "parse_error", "provider": "sse.cn", "host": "query.sse.com.cn",
+        "endpoint": "/security/stock/queryCompanyBulletin.do", "request_count": 1, "http_status": 200,
+    }
+    assert "raw invalid value" not in json.dumps(result)
+
+
+@pytest.mark.parametrize(("overrides", "endpoint", "method", "reason"), [
+    ({"STOCK_DATA_SHARED_CAPABILITIES": ""}, official.SSE, "GET", "exchange_disclosures_protection_not_enabled"),
+    ({"STOCK_DATA_SHARED_DB": "relative.sqlite"}, official.SSE, "GET", "shared_storage_configuration_invalid"),
+    ({"STOCK_DATA_SHARED_ENTITLEMENT": "another"}, official.SSE, "GET", "shared_operation_not_found"),
+    ({}, official.SZSE, "GET", "unsupported"),
+    ({}, official.SSE + "/unverified", "GET", "unsupported"),
+    ({}, official.PBOC, "GET", "pboc_disclosures_not_supported_in_shared_operation"),
+])
+def test_unconfigured_or_wrong_disclosure_route_never_sends(
+    shared_disclosures, monkeypatch, overrides, endpoint, method, reason,
+):
+    protection, cache, entitlement = shared_disclosures
+    with (
+        protection.shared_operation(cache, entitlement, 1, 20) as operation,
+        patch.object(official.requests, "get") as get,
+        patch.object(official.requests, "post") as post,
+    ):
+        monkeypatch.setenv(protection.OPERATION_ENV, operation.operation_id)
+        for name, value in overrides.items():
+            monkeypatch.setenv(name, value)
+        with pytest.raises(official.DisclosureError) as denied:
+            official._read(endpoint, method=method)
+        assert (denied.value.reason, denied.value.as_dict()["request_count"]) == (reason, 0)
+        get.assert_not_called()
+        post.assert_not_called()
+        assert operation.counts()["http"] == 0
 
 
 def test_stock_tool_works_without_search_engines_and_keeps_official_identity(monkeypatch):
